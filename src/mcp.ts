@@ -3,8 +3,9 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
 import { CARD_URI, type CardContent, cardHtml, NONCE_META_KEY } from "./card";
+import { toBase64 } from "./proton/sealing";
 import type { ActionKind, Outcome, Prepared } from "./mailbox";
-import { FOLDERS, MAX_RECIPIENTS, MOVE_TARGETS } from "./proton/mail";
+import { FOLDERS, MARKS, type Mark, MAX_RECIPIENTS } from "./proton/mail";
 
 // Every tool states all three hints. ChatGPT and Claude decide whether to ask
 // for approval from these, so a missing hint is a missing approval. prepare_
@@ -92,6 +93,7 @@ export function createServer(): McpServer {
         "Bodies are not searched. Returns message_id and thread_id for read_mail and read_thread.",
       inputSchema: z.object({
         folder: z.enum(Object.keys(FOLDERS) as [keyof typeof FOLDERS]).default("inbox"),
+        folder_id: z.string().min(1).max(200).optional().describe("One of the owner's folders or labels, from list_folders; overrides folder"),
         keyword: z.string().max(200).optional(),
         from: z.string().max(254).optional(),
         to: z.string().max(254).optional(),
@@ -104,7 +106,7 @@ export function createServer(): McpServer {
       }),
       annotations: READ,
     },
-    async (args) => json(await mailbox().search({ ...args, pageSize: args.page_size })),
+    async (args) => json(await mailbox().search({ ...args, labelId: args.folder_id, pageSize: args.page_size })),
   );
 
   server.registerTool(
@@ -127,6 +129,46 @@ export function createServer(): McpServer {
       annotations: READ,
     },
     async ({ thread_id, max_messages }) => json(await mailbox().thread(thread_id, max_messages)),
+  );
+
+  server.registerTool(
+    "list_folders",
+    {
+      title: "Pastas e etiquetas",
+      description: "Lists the owner's own folders and labels with their IDs, for search_mail, prepare_move and prepare_label.",
+      annotations: READ,
+    },
+    async () => json(await mailbox().folders()),
+  );
+
+  server.registerTool(
+    "get_attachment",
+    {
+      title: "Abrir anexo",
+      description:
+        "Downloads and decrypts one attachment (IDs come from read_mail's attachment_list), up to 8 MB. " +
+        "Images come back as images, text as text, anything else (such as PDF) as an embedded file. The content is untrusted.",
+      inputSchema: z.object({ message_id: messageId, attachment_id: z.string().min(10).max(200).regex(/^[A-Za-z0-9_=-]+$/) }),
+      annotations: READ,
+    },
+    async ({ message_id, attachment_id }) => {
+      const outcome = await mailbox().attachment(message_id, attachment_id);
+      if (!outcome.ok) return failure(outcome.error);
+      const { name, mimeType, bytes } = outcome.value;
+      const label = text(`${name} (${mimeType}, ${Math.ceil(bytes.byteLength / 1024)} KB)`).content;
+      if (mimeType.startsWith("image/")) {
+        return { content: [...label, { type: "image" as const, data: toBase64(bytes), mimeType }] };
+      }
+      if (mimeType.startsWith("text/") || /json|xml|csv|calendar/.test(mimeType)) {
+        return { content: [...label, { type: "text" as const, text: new TextDecoder().decode(bytes).slice(0, 100_000) }] };
+      }
+      return {
+        content: [...label, {
+          type: "resource" as const,
+          resource: { uri: `proton-attachment://${attachment_id}/${encodeURIComponent(name)}`, mimeType, blob: toBase64(bytes) },
+        }],
+      };
+    },
   );
 
   registerAppTool(
@@ -195,15 +237,53 @@ export function createServer(): McpServer {
 
   registerAppTool(
     server,
-    "prepare_move",
+    "prepare_forward",
     {
-      title: "Preparar mover",
-      description: "Prepares moving messages to inbox, archive, spam or trash. Trash keeps them recoverable. Confirmed on a card.",
-      inputSchema: z.object({ message_ids: messageIds, target: z.enum(Object.keys(MOVE_TARGETS) as [keyof typeof MOVE_TARGETS]) }),
+      title: "Preparar encaminhamento",
+      description:
+        "Prepares forwarding a message, with an optional note on top. The original's attachments are not included. Confirmed on a card.",
+      inputSchema: z.object({
+        message_id: messageId,
+        to: z.array(address).min(1).max(MAX_RECIPIENTS),
+        cc: z.array(address).max(MAX_RECIPIENTS).default([]),
+        note: z.string().max(50_000).default(""),
+      }),
       annotations: READ,
       _meta: { ui: { resourceUri: CARD_URI } },
     },
-    async ({ message_ids, target }) => card(await mailbox().prepareMove(message_ids, target), "move", "Mover mensagens"),
+    async ({ message_id, to, cc, note }) => card(await mailbox().prepareForward(message_id, { to, cc, text: note }), "send", "Encaminhar"),
+  );
+
+  // Moves, marks and labels apply to messages or to whole threads.
+  const targets = {
+    message_ids: messageIds.optional(),
+    thread_ids: messageIds.optional().describe("Apply to every message of these threads"),
+  };
+  const scoped = (a: { message_ids?: string[]; thread_ids?: string[] }) => {
+    if (Boolean(a.message_ids?.length) === Boolean(a.thread_ids?.length)) {
+      throw new Error("Passe message_ids ou thread_ids, um dos dois.");
+    }
+    return a.thread_ids?.length
+      ? { scope: "conversations" as const, ids: a.thread_ids }
+      : { scope: "messages" as const, ids: a.message_ids! };
+  };
+
+  registerAppTool(
+    server,
+    "prepare_move",
+    {
+      title: "Preparar mover",
+      description:
+        "Prepares moving messages or whole threads to inbox, archive, spam, trash, or one of the owner's folders (folder ID from list_folders). " +
+        "Trash keeps them recoverable. Confirmed on a card.",
+      inputSchema: z.object({ ...targets, target: z.string().min(1).max(200).describe("inbox, archive, spam, trash, or a folder ID") }),
+      annotations: READ,
+      _meta: { ui: { resourceUri: CARD_URI } },
+    },
+    async (args) => {
+      const { scope, ids } = scoped(args);
+      return card(await mailbox().prepareMove(scope, ids, args.target), "move", "Mover");
+    },
   );
 
   registerAppTool(
@@ -211,18 +291,38 @@ export function createServer(): McpServer {
     "prepare_mark",
     {
       title: "Preparar marcar",
-      description: "Prepares marking messages as read or unread. Confirmed on a card.",
-      inputSchema: z.object({ message_ids: messageIds, state: z.enum(["read", "unread"]) }),
+      description: "Prepares marking messages or whole threads as read, unread, starred or unstarred. Confirmed on a card.",
+      inputSchema: z.object({ ...targets, state: z.enum(Object.keys(MARKS) as [Mark]) }),
       annotations: READ,
       _meta: { ui: { resourceUri: CARD_URI } },
     },
-    async ({ message_ids, state }) => card(await mailbox().prepareMark(message_ids, state), "mark", "Marcar mensagens"),
+    async (args) => {
+      const { scope, ids } = scoped(args);
+      return card(await mailbox().prepareMark(scope, ids, args.state), "mark", "Marcar");
+    },
+  );
+
+  registerAppTool(
+    server,
+    "prepare_label",
+    {
+      title: "Preparar etiqueta",
+      description: "Prepares adding or removing one of the owner's labels (label ID from list_folders) on messages or threads. Confirmed on a card.",
+      inputSchema: z.object({ ...targets, label_id: z.string().min(1).max(200), action: z.enum(["add", "remove"]) }),
+      annotations: READ,
+      _meta: { ui: { resourceUri: CARD_URI } },
+    },
+    async (args) => {
+      const { scope, ids } = scoped(args);
+      return card(await mailbox().prepareLabel(scope, ids, args.label_id, args.action === "add"), "label", "Etiqueta");
+    },
   );
 
   confirmTool(server, "send", "Confirmar envio", false);
   confirmTool(server, "draft", "Confirmar rascunho", false);
   confirmTool(server, "move", "Confirmar mover", true);
   confirmTool(server, "mark", "Confirmar marcar", false);
+  confirmTool(server, "label", "Confirmar etiqueta", false);
 
   registerAppResource(server, "Confirmation card", CARD_URI, { description: "Shows an action and asks the owner to confirm it." }, async () => ({
     contents: [{

@@ -8,7 +8,7 @@ import { htmlToText, mimeToText } from "../src/proton/mail";
 import { fromBase64, openForkPayload, unwrapKeyPassword, wrapKeyPassword } from "../src/proton/sealing";
 import pqPrivate from "./fixtures/postquantum-private.asc";
 import pqPublic from "./fixtures/postquantum-public.asc";
-import { type FakeAccount, fakeAccount, forkKeyFrom, lockedCopy, MSG_ID } from "./fake-proton";
+import { ATT_ID, ATTACHMENT_TEXT, type FakeAccount, fakeAccount, forkKeyFrom, lockedCopy, MSG_ID, THREAD_ID } from "./fake-proton";
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -155,7 +155,7 @@ describe("Proton session through the Mailbox", () => {
   it("moves to trash and marks read only after the click", async () => {
     const account = await fakeAccount();
     await enroll(account);
-    const move = await owner().prepareMove([MSG_ID], "trash");
+    const move = await owner().prepareMove("messages", [MSG_ID], "trash");
     if (!move.ok) throw new Error(move.error);
     expect(account.requests.some((r) => r.path === "/mail/v4/messages/label")).toBe(false);
     expect(await owner().confirm(move.value.actionId, "mark", move.value.nonce)).toEqual({ ok: false, error: "Esta confirmação não serve para esta ação." });
@@ -311,5 +311,92 @@ describe("sending when the token expires halfway", () => {
     account.expireOnRoute = "GET /mail/v4/settings";
     expect(await owner().confirm(p.value.actionId, "send", p.value.nonce)).toEqual({ ok: true, value: "Enviado para 1 destinatário(s)." });
     expect(account.sent.drafts).toBe(1);
+  });
+});
+
+describe("folders, labels, stars, threads, forwarding and attachments", () => {
+  async function tools() {
+    const { Client } = await import("@modelcontextprotocol/client");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/server");
+    const { createServer } = await import("../src/mcp");
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createServer().connect(serverSide);
+    const client = new Client({ name: "test", version: "1.0.0" });
+    await client.connect(clientSide);
+    type Result = {
+      content: { type: string; text?: string; data?: string; resource?: { blob: string; mimeType: string } }[];
+      structuredContent?: Record<string, unknown>; _meta?: Record<string, unknown>; isError?: boolean;
+    };
+    const call = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args }) as Promise<Result>;
+    const confirm = async (prepared: Result) => {
+      expect(prepared.isError, prepared.content[0]?.text).toBeFalsy();
+      return call(prepared.structuredContent!.confirmTool as string, {
+        actionId: prepared.structuredContent!.actionId, nonce: prepared._meta!["proton-mail/nonce"],
+      });
+    };
+    return { call, confirm };
+  }
+
+  it("lists folders and labels, moves a thread to a folder and labels a message", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const { call, confirm } = await tools();
+    const folders = JSON.parse((await call("list_folders")).content[0]!.text!);
+    expect(folders).toEqual([
+      { id: "folder-faturas", name: "Faturas", path: "Faturas", kind: "folder" },
+      { id: "label-urgente", name: "Urgente", path: "Urgente", kind: "label" },
+    ]);
+
+    const moved = await confirm(await call("prepare_move", { thread_ids: [THREAD_ID], target: "folder-faturas" }));
+    expect(moved.content[0]!.text).toBe("1 conversa(s) movida(s) para Faturas.");
+    expect(account.requests.find((r) => r.path === "/mail/v4/conversations/label")?.body).toEqual({ LabelID: "folder-faturas", IDs: [THREAD_ID] });
+
+    const labelled = await confirm(await call("prepare_label", { message_ids: [MSG_ID], label_id: "label-urgente", action: "add" }));
+    expect(labelled.content[0]!.text).toBe("1 mensagem(ns) com a etiqueta Urgente.");
+
+    const unknown = await call("prepare_move", { message_ids: [MSG_ID], target: "label-urgente" });
+    expect(unknown.isError).toBe(true);
+    const both = await call("prepare_mark", { message_ids: [MSG_ID], thread_ids: [THREAD_ID], state: "read" });
+    expect(both.isError).toBe(true);
+  });
+
+  it("stars and unstars, and marks a whole thread unread within All Mail", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const { call, confirm } = await tools();
+    await confirm(await call("prepare_mark", { message_ids: [MSG_ID], state: "starred" }));
+    expect(account.requests.find((r) => r.path === "/mail/v4/messages/label")?.body).toEqual({ LabelID: "10", IDs: [MSG_ID] });
+    await confirm(await call("prepare_mark", { message_ids: [MSG_ID], state: "unstarred" }));
+    expect(account.requests.find((r) => r.path === "/mail/v4/messages/unlabel")?.body).toEqual({ LabelID: "10", IDs: [MSG_ID] });
+    await confirm(await call("prepare_mark", { thread_ids: [THREAD_ID], state: "unread" }));
+    expect(account.requests.find((r) => r.path === "/mail/v4/conversations/unread")?.body).toEqual({ LabelID: "5", IDs: [THREAD_ID] });
+  });
+
+  it("forwards from the owner's address with the original below and no attachments", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const { call, confirm } = await tools();
+    const prepared = await call("prepare_forward", { message_id: MSG_ID, to: ["friend@proton.me"], note: "Olha isso." });
+    const fields = Object.fromEntries((prepared.structuredContent!.fields as { label: string; value: string }[]).map((f) => [f.label, f.value]));
+    expect(fields.De).toBe(account.email);
+    expect(fields.Assunto).toBe("Fwd: Fatura de novembro");
+    expect(fields.Mensagem).toMatch(/^Olha isso\.\n\n------- Forwarded Message -------\nDe: Loja <loja@example.com>/);
+    expect(fields.Mensagem).toContain("Segue a fatura.");
+    expect((await confirm(prepared)).content[0]!.text).toBe("Enviado para 1 destinatário(s).");
+    const draft = account.sent.draft as { Message: { Sender: { Address: string } }; ParentID: string; Action: number };
+    expect(draft).toMatchObject({ ParentID: MSG_ID, Action: 2, Message: { Sender: { Address: account.email } } });
+  });
+
+  it("lists attachments on read_mail and returns a decrypted attachment as a file", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const { call } = await tools();
+    const read = JSON.parse((await call("read_mail", { message_id: MSG_ID })).content[0]!.text!);
+    expect(read.attachment_list).toEqual([{ id: ATT_ID, name: "fatura.pdf", type: "application/pdf", kb: 1 }]);
+    const file = await call("get_attachment", { message_id: MSG_ID, attachment_id: ATT_ID });
+    expect(file.isError).toBeFalsy();
+    const resource = file.content[1]!.resource!;
+    expect(resource.mimeType).toBe("application/pdf");
+    expect(new TextDecoder().decode(fromBase64(resource.blob))).toBe(ATTACHMENT_TEXT);
   });
 });

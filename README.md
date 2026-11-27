@@ -8,12 +8,13 @@ Um servidor MCP remoto e pessoal para a Proton Mail. Roda no Cloudflare Workers 
 - **Entrar na Proton:** a página `/admin` só existe com o secret `ENROLL_OPEN=1`; sem ele, responde 404. Ela pede o token e mostra um QR para o app da Proton (**Configurações → Entrar em outro dispositivo**). O Worker só aceita a conta `OWNER_EMAIL`. Depois de entrar, apague `ENROLL_OPEN`.
 - **Sessão:** o Durable Object `Mailbox` guarda a sessão da Proton e a senha das chaves cifrada com a chave que a Proton guarda para essa sessão (local key, como a proton-cli). Revogar a sessão no painel da Proton inutiliza o que está guardado.
 - **Leitura sem aprovação:**
-  - `search_mail`
-  - `read_mail`
-  - `read_thread`
-  - `whoami`
+  - `search_mail` (pastas do sistema ou as suas, por `folder_id`)
+  - `read_mail` (com a lista de anexos) e `read_thread`
+  - `get_attachment`: imagem, texto ou arquivo (PDF), até 8 MB
+  - `list_folders`: suas pastas e etiquetas
+  - `whoami`: confere a sessão e as chaves ao vivo
 - **Mudanças só com clique:**
-  - `prepare_send`, `prepare_reply`, `prepare_draft`, `prepare_move` e `prepare_mark` não mudam nada na Proton. Elas mostram um cartão no chat.
+  - `prepare_send`, `prepare_reply`, `prepare_forward`, `prepare_draft`, `prepare_move`, `prepare_mark` (lida, não lida, estrela) e `prepare_label` não mudam nada. Mover, marcar e etiquetar valem para mensagens ou conversas inteiras. Tudo sai de `OWNER_EMAIL` na Proton. Elas mostram um cartão no chat.
   - O botão **Confirmar** chama `confirm_*` com um código de uso único. Uma ação nunca roda duas vezes.
 - **Envio:** texto puro, para endereços da Proton (com criptografia ponta a ponta) e externos simples.
   - É recusado quando o contato tem configuração própria, o destinatário publica chave PGP ou a conta assina mensagens externas.
@@ -25,7 +26,7 @@ O protocolo segue a [proton-cli v5.6.0](https://github.com/roman-16/proton-cli/t
 
 ```sh
 npm install
-npm test              # 24 testes no workerd, com vetores da proton-cli e uma Proton simulada
+npm test              # 30 testes no workerd, com vetores da proton-cli e uma Proton simulada
 npm run build         # dry run
 npm run vendor && npx wrangler deploy
 ```

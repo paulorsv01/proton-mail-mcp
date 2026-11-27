@@ -8,13 +8,9 @@ const ACTION_TTL_MS = 15 * 60 * 1000;
 const FORK_LIFE_MS = 9 * 60 * 1000;
 const LOCAL_KEY_PATH = "/auth/v4/sessions/local/key";
 
-export type ActionKind = "send" | "draft" | "move" | "mark";
-type Payloads = {
-  send: mail.Draft;
-  draft: mail.Draft;
-  move: { ids: string[]; target: mail.MoveTarget };
-  mark: { ids: string[]; state: "read" | "unread" };
-};
+export type ActionKind = "send" | "draft" | "move" | "mark" | "label";
+type Change = { scope: mail.Scope; ids: string[]; mutation: mail.Mutation; summary: string };
+type Payloads = { send: mail.Draft; draft: mail.Draft; move: Change; mark: Change; label: Change };
 
 export type Field = { label: string; value: string };
 export type Prepared = { actionId: string; nonce: string; expiresAt: number; fields: Field[] };
@@ -268,12 +264,22 @@ export class Mailbox extends DurableObject<Env> {
     return this.run(async (t) => mail.readThread(t, await this.unlocked(t), id, maxMessages));
   }
 
+  // ---- Reads that need the keys ----
+
+  folders() {
+    return this.run((t) => mail.listLabels(t));
+  }
+
+  attachment(messageId: string, attachmentId: string) {
+    return this.run(async (t) => mail.attachment(t, await this.unlocked(t), messageId, attachmentId));
+  }
+
   // ---- Prepared actions ----
 
   prepareNew(input: { to: string[]; cc: string[]; bcc: string[]; subject: string; body: string }, kind: "send" | "draft" = "send") {
     return this.run(async (t) => {
       const keys = await this.unlocked(t);
-      const ring = mail.sendingAddress(keys);
+      const ring = mail.sendingAddress(keys, this.env.OWNER_EMAIL);
       const draft: mail.Draft = {
         addressId: ring.address.ID,
         to: mail.normalizeAddresses(input.to),
@@ -289,35 +295,73 @@ export class Mailbox extends DurableObject<Env> {
   prepareReply(parentId: string, body: string, all: boolean, kind: "send" | "draft" = "send") {
     return this.run(async (t) => {
       const keys = await this.unlocked(t);
-      const draft = await mail.replyDraft(t, keys, parentId, body, all);
-      const from = keys.addresses.get(draft.addressId)?.address.Email ?? "";
-      return this.prepare(kind, draft, draftFields(from, draft));
+      const draft = await mail.replyDraft(t, keys, this.env.OWNER_EMAIL, parentId, body, all);
+      return this.prepare(kind, draft, draftFields(this.env.OWNER_EMAIL, draft));
     });
   }
 
-  prepareMove(ids: string[], target: mail.MoveTarget) {
+  prepareForward(parentId: string, input: { to: string[]; cc: string[]; text: string }) {
     return this.run(async (t) => {
-      const fields = [{ label: "Destino", value: target }, ...(await this.describe(t, ids))];
-      return this.prepare("move", { ids, target }, fields);
+      const keys = await this.unlocked(t);
+      const draft = await mail.forwardDraft(t, keys, this.env.OWNER_EMAIL, parentId, input);
+      const fields = draftFields(this.env.OWNER_EMAIL, draft);
+      fields.push({ label: "Anexos", value: "Os anexos do original não vão junto." });
+      return this.prepare("send", draft, fields);
     });
   }
 
-  prepareMark(ids: string[], state: "read" | "unread") {
+  // target is a system folder name or the ID of one of the owner's folders.
+  prepareMove(scope: mail.Scope, ids: string[], target: string) {
     return this.run(async (t) => {
-      const fields = [{ label: "Marcar como", value: state === "read" ? "lida" : "não lida" }, ...(await this.describe(t, ids))];
-      return this.prepare("mark", { ids, state }, fields);
+      const system = (mail.MOVE_TARGETS as Record<string, string>)[target];
+      let labelId = system;
+      let name = target;
+      if (!labelId) {
+        const folder = (await mail.listLabels(t)).find((l) => l.kind === "folder" && l.id === target);
+        if (!folder) throw new Error("Pasta desconhecida. Use list_folders para ver os IDs.");
+        labelId = folder.id;
+        name = folder.path;
+      }
+      const change: Change = { scope, ids, mutation: { op: "label", labelId }, summary: `movida(s) para ${name}` };
+      return this.prepare("move", change, [{ label: "Destino", value: name }, ...(await this.describe(t, scope, ids))]);
     });
   }
 
-  private async describe(tokens: Tokens, ids: string[]): Promise<Field[]> {
+  prepareMark(scope: mail.Scope, ids: string[], state: mail.Mark) {
+    return this.run(async (t) => {
+      const names = { read: "lida", unread: "não lida", starred: "com estrela", unstarred: "sem estrela" } as const;
+      const change: Change = { scope, ids, mutation: mail.MARKS[state], summary: `marcada(s) como ${names[state]}` };
+      return this.prepare("mark", change, [{ label: "Marcar como", value: names[state] }, ...(await this.describe(t, scope, ids))]);
+    });
+  }
+
+  prepareLabel(scope: mail.Scope, ids: string[], labelId: string, add: boolean) {
+    return this.run(async (t) => {
+      const label = (await mail.listLabels(t)).find((l) => l.kind === "label" && l.id === labelId);
+      if (!label) throw new Error("Etiqueta desconhecida. Use list_folders para ver os IDs.");
+      const change: Change = {
+        scope, ids, mutation: { op: add ? "label" : "unlabel", labelId },
+        summary: add ? `com a etiqueta ${label.path}` : `sem a etiqueta ${label.path}`,
+      };
+      const fields = [{ label: add ? "Adicionar etiqueta" : "Remover etiqueta", value: label.path }, ...(await this.describe(t, scope, ids))];
+      return this.prepare("label", change, fields);
+    });
+  }
+
+  // What the card lists. Threads and messages come back with their metadata
+  // only; bodies are never fetched for this.
+  private async describe(tokens: Tokens, scope: mail.Scope, ids: string[]): Promise<Field[]> {
     const fields: Field[] = [];
     for (const id of ids.slice(0, 10)) {
-      const { Message } = await call<{ Message: { Subject: string; Sender: { Address: string } } }>(
-        tokens, "GET", `/mail/v4/messages/${protonId(id)}`,
-      );
-      fields.push({ label: "Mensagem", value: `${Message.Sender.Address}: ${Message.Subject}` });
+      if (scope === "conversations") {
+        const r = await call<{ Conversation: { Subject: string; NumMessages: number } }>(tokens, "GET", `/mail/v4/conversations/${protonId(id)}`);
+        fields.push({ label: "Conversa", value: `${r.Conversation.Subject} (${r.Conversation.NumMessages} mensagens)` });
+      } else {
+        const r = await call<{ Message: { Subject: string; Sender: { Address: string } } }>(tokens, "GET", `/mail/v4/messages/${protonId(id)}`);
+        fields.push({ label: "Mensagem", value: `${r.Message.Sender.Address}: ${r.Message.Subject}` });
+      }
     }
-    if (ids.length > 10) fields.push({ label: "E mais", value: `${ids.length - 10} mensagens` });
+    if (ids.length > 10) fields.push({ label: "E mais", value: `${ids.length - 10}` });
     return fields;
   }
 
@@ -375,15 +419,10 @@ export class Mailbox extends DurableObject<Env> {
       await mail.saveDraft(tokens, await this.unlocked(tokens), draft);
       return "Rascunho salvo na pasta Rascunhos da Proton.";
     }
-    const refusedNote = (n: number) => (n ? ` ${n} recusada(s) pela Proton.` : "");
-    if (kind === "move") {
-      const { ids, target } = JSON.parse(payload) as Payloads["move"];
-      const r = await mail.move(tokens, ids, target);
-      return `${r.changed} mensagem(ns) movida(s) para ${target}.${refusedNote(r.refused.length)}`;
-    }
-    const { ids, state } = JSON.parse(payload) as Payloads["mark"];
-    const r = await mail.mark(tokens, ids, state);
-    return `${r.changed} mensagem(ns) marcada(s) como ${state === "read" ? "lida" : "não lida"}.${refusedNote(r.refused.length)}`;
+    const change = JSON.parse(payload) as Change;
+    const r = await mail.mutate(tokens, change.scope, change.ids, change.mutation);
+    const noun = change.scope === "conversations" ? "conversa(s)" : "mensagem(ns)";
+    return `${r.changed} ${noun} ${change.summary}.${r.refused.length ? ` ${r.refused.length} recusada(s) pela Proton.` : ""}`;
   }
 }
 

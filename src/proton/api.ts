@@ -102,21 +102,54 @@ export async function call<T>(
 }
 
 async function readBounded(response: Response): Promise<string> {
+  return new TextDecoder().decode(await readBytes(response, MAX_BODY_BYTES));
+}
+
+async function readBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
   const reader = response.body?.getReader();
-  if (!reader) return "";
+  if (!reader) return new Uint8Array();
   const chunks: Uint8Array[] = [];
   let size = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.byteLength;
-    if (size > MAX_BODY_BYTES) {
+    if (size > maxBytes) {
       await reader.cancel();
       throw new ProtonError(response.status, 0, "Proton's answer is larger than this server accepts.");
     }
     chunks.push(value);
   }
-  return new TextDecoder().decode(concat(chunks));
+  return concat(chunks);
+}
+
+// Attachment bodies come back as raw OpenPGP data packets, not JSON
+// (service/mail/attachments.go). Errors still arrive as JSON.
+export async function download(tokens: Tokens, path: string, maxBytes: number): Promise<Uint8Array> {
+  const response = await fetch(new URL(BASE_URL + path), {
+    headers: {
+      "User-Agent": USER_AGENT,
+      "x-pm-appversion": APP_VERSION,
+      "x-pm-uid": tokens.uid,
+      Authorization: `Bearer ${tokens.access}`,
+    },
+    redirect: "manual",
+    signal: AbortSignal.timeout(TIMEOUT_MS * 2),
+  });
+  if (!response.ok) {
+    const body = await readBounded(response).catch(() => "");
+    let code = 0;
+    let message = `HTTP ${response.status}`;
+    try {
+      const json = JSON.parse(body) as { Code?: number; Error?: string };
+      code = json.Code ?? 0;
+      message = json.Error ?? message;
+    } catch {
+      // Not JSON; keep the status.
+    }
+    throw new ProtonError(response.status, code, message);
+  }
+  return readBytes(response, maxBytes);
 }
 
 export function concat(chunks: Uint8Array[]): Uint8Array {

@@ -2,6 +2,8 @@ import {
   createMessage,
   encrypt,
   encryptKey,
+  encryptSessionKey,
+  generateSessionKey,
   generateKey,
   type PrivateKey,
   type PublicKey,
@@ -18,6 +20,8 @@ export const KEY_PASSWORD = "20ssOkPNuXPd1Q0ROdPTLZ5NpUuCcjO";
 export const OWNER = "owner@proton.me";
 // Proton IDs are 86 base64url characters and "==".
 export const MSG_ID = `${"Qx7mR2kP9vL4wN8z".repeat(5)}aB3dE6==`;
+export const ATT_ID = `${"Ak8sD3fG6hJ9kL2z".repeat(5)}pQ1wE5==`;
+export const ATTACHMENT_TEXT = "%PDF-1.4 fatura de teste";
 export const THREAD_ID = `${"Tc5hJ1sY0uG7fK2q".repeat(5)}xW9eR4==`;
 
 type Captured = { method: string; path: string; body: unknown };
@@ -56,6 +60,7 @@ async function sealFork(key: Uint8Array, keyPassword: string): Promise<string> {
 export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
   const user = await generateKey({ userIDs: [{ email: "user@proton.local" }], type: "ecc", format: "object" });
   const address = await generateKey({ userIDs: [{ email }], type: "ecc", format: "object" });
+  const alias = await generateKey({ userIDs: [{ email: "alias@proton.me" }], type: "ecc", format: "object" });
   const friend = await generateKey({ userIDs: [{ email: "friend@proton.me" }], type: "ecc", format: "object" });
   const token = "a3f1c2d4e5b6a7980123456789abcdef0123456789abcdef0123456789abcdef";
   const lockedUser = await encryptKey({ privateKey: user.privateKey, passphrase: KEY_PASSWORD });
@@ -70,12 +75,24 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
     Keys: [{ ID: "ak", PrivateKey: lockedAddress.armor(), Token: tokenMessage, Signature: tokenSignature, Active: 1, Primary: 1, Flags: 3 }],
   };
 
+  // A second address, ordered first, so "sends from the owner" is tested.
+  const aliasRecord = {
+    ID: "addr-0", Email: "alias@proton.me", DisplayName: "", Status: 1, Send: 1, Receive: 1, Order: 0,
+    Keys: [{ ID: "alk", PrivateKey: (await encryptKey({ privateKey: alias.privateKey, passphrase: KEY_PASSWORD })).armor(), Active: 1, Primary: 1, Flags: 3 }],
+  };
+
   const incoming = async (text: string) => encrypt({ message: await createMessage({ text }), encryptionKeys: address.publicKey });
+  // An attachment the way Proton stores one: a data packet, and key packets
+  // for the address key listed on the message.
+  const attKey = await generateSessionKey({ encryptionKeys: address.publicKey });
+  const attData = (await encrypt({ message: await createMessage({ binary: new TextEncoder().encode(ATTACHMENT_TEXT) }), sessionKey: attKey, format: "binary" })) as Uint8Array;
+  const attKeyPackets = (await encryptSessionKey({ ...attKey, encryptionKeys: address.publicKey, format: "binary" })) as Uint8Array;
   const messages: Record<string, Record<string, unknown>> = {
     [MSG_ID]: {
       ID: MSG_ID, ConversationID: THREAD_ID, AddressID: "addr-1", Subject: "Fatura de novembro",
       Sender: { Name: "Loja", Address: "loja@example.com" }, ToList: [{ Name: "", Address: email }], CCList: [{ Address: "friend@proton.me" }],
-      ReplyTos: [{ Address: "faturas@example.com" }], Time: 1_795_000_000, Unread: 1, NumAttachments: 0, MIMEType: "text/html",
+      ReplyTos: [{ Address: "faturas@example.com" }], Time: 1_795_000_000, Unread: 1, NumAttachments: 1, MIMEType: "text/html",
+      Attachments: [{ ID: ATT_ID, Name: "fatura.pdf", MIMEType: "application/pdf", Size: 24, KeyPackets: toBase64(attKeyPackets) }],
       Body: await incoming("<p>Olá</p><script>alert(1)</script><p>Segue a fatura.</p>"),
     },
   };
@@ -123,7 +140,7 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
       if (route === "GET /core/v4/users") return reply(200, { User: userRecord });
       if (route === "GET /core/v4/addresses") {
         const record = account.breakAddressToken ? { ...addressRecord, Keys: addressRecord.Keys.map((k) => ({ ...k, Signature: tokenSignatureOther })) } : addressRecord;
-        return reply(200, { Addresses: [record] });
+        return reply(200, { Addresses: [record, aliasRecord] });
       }
       if (route === "PUT /auth/v4/sessions/local/key") {
         localKey = (body as { Key: string }).Key;
@@ -136,7 +153,19 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
       }
       const message = /^GET \/mail\/v4\/messages\/([^/]+)$/.exec(route);
       if (message && messages[message[1]!]) return reply(200, { Message: messages[message[1]!] });
-      if (route === "PUT /mail/v4/messages/label" || route === "PUT /mail/v4/messages/read" || route === "PUT /mail/v4/messages/unread") {
+      if (route === `GET /mail/v4/attachments/${ATT_ID}`) return new Response(attData);
+      if (route === "GET /core/v4/labels") {
+        const type = url.searchParams.get("Type");
+        const labels = type === "3"
+          ? [{ ID: "folder-faturas", Name: "Faturas", Path: "Faturas", Order: 1 }]
+          : [{ ID: "label-urgente", Name: "Urgente", Path: "Urgente", Order: 1 }];
+        return reply(200, { Labels: labels });
+      }
+      if (route === `GET /mail/v4/conversations/${THREAD_ID}`) {
+        const { Body: _, ...meta } = messages[MSG_ID]!;
+        return reply(200, { Conversation: { Subject: meta.Subject, NumMessages: 1 }, Messages: [meta] });
+      }
+      if (/^PUT \/mail\/v4\/(messages|conversations)\/(label|unlabel|read|unread)$/.test(route)) {
         const ids = (body as { IDs: string[] }).IDs;
         return reply(200, { Code: 1001, Responses: ids.map((ID) => ({ ID, Response: { Code: 1000 } })) });
       }

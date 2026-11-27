@@ -10,9 +10,9 @@ import {
   readMessage,
   type PublicKey,
 } from "openpgp";
-import { call, id as protonId, ProtonError, type Tokens } from "./api";
+import { call, download, id as protonId, ProtonError, type Tokens } from "./api";
 import type { AddressRing, Unlocked } from "./keys";
-import { toBase64 } from "./sealing";
+import { fromBase64, toBase64 } from "./sealing";
 
 // Mail operations ported from proton-cli v5.6.0 internal/service/mail.
 
@@ -49,7 +49,7 @@ type ApiMessage = {
   LabelIDs?: string[];
   Body?: string;
   MIMEType?: string;
-  Attachments?: { Name: string; MIMEType: string; Size: number }[];
+  Attachments?: { ID: string; Name: string; MIMEType: string; Size: number; KeyPackets?: string }[];
 };
 
 const MAX_TEXT = 20_000;
@@ -82,12 +82,15 @@ function summary(m: ApiMessage) {
     date: new Date(m.Time * 1000).toISOString(),
     unread: m.Unread === 1,
     attachments: m.NumAttachments,
-    ...(m.Attachments?.length ? { attachment_names: m.Attachments.map((a) => `${clean(a.Name)} (${a.MIMEType}, ${Math.ceil(a.Size / 1024)} KB)`) } : {}),
+    ...(m.Attachments?.length
+      ? { attachment_list: m.Attachments.map((a) => ({ id: a.ID, name: clean(a.Name), type: a.MIMEType, kb: Math.ceil(a.Size / 1024) })) }
+      : {}),
   };
 }
 
 export type SearchInput = {
   folder: Folder;
+  labelId?: string;
   keyword?: string;
   from?: string;
   to?: string;
@@ -104,7 +107,7 @@ const day = (value: string) => Math.floor(Date.parse(`${value}T00:00:00Z`) / 100
 // listQuery in messages.go: the folder, optional filters, inclusive UTC days.
 export async function search(tokens: Tokens, input: SearchInput) {
   const q = new URLSearchParams({
-    LabelID: FOLDERS[input.folder],
+    LabelID: input.labelId ?? FOLDERS[input.folder],
     Sort: "Time",
     Desc: "1",
     Page: String(input.page),
@@ -268,12 +271,53 @@ async function batch(tokens: Tokens, path: string, ids: string[], fields: Record
   return { changed: ids.length - refused.length, refused };
 }
 
-export function move(tokens: Tokens, ids: string[], target: MoveTarget) {
-  return batch(tokens, "/mail/v4/messages/label", ids, { LabelID: MOVE_TARGETS[target] });
+
+// mutations.go: the same primitives for messages and for whole threads
+// (conversations). Moving is applying a folder; starring is the label 10.
+// Marking a thread unread applies within All Mail (scopeOf("")).
+export type Scope = "messages" | "conversations";
+const STARRED = "10";
+const ALL_MAIL = "5";
+
+export type Mutation =
+  | { op: "label"; labelId: string }
+  | { op: "unlabel"; labelId: string }
+  | { op: "read" }
+  | { op: "unread" };
+
+export function mutate(tokens: Tokens, scope: Scope, ids: string[], m: Mutation) {
+  const base = `/mail/v4/${scope}`;
+  switch (m.op) {
+    case "label":
+    case "unlabel":
+      return batch(tokens, `${base}/${m.op}`, ids, { LabelID: m.labelId });
+    case "read":
+      return batch(tokens, `${base}/read`, ids);
+    case "unread":
+      return batch(tokens, `${base}/unread`, ids, scope === "conversations" ? { LabelID: ALL_MAIL } : {});
+  }
 }
 
-export function mark(tokens: Tokens, ids: string[], state: "read" | "unread") {
-  return batch(tokens, `/mail/v4/messages/${state}`, ids);
+export const MARKS = {
+  read: { op: "read" },
+  unread: { op: "unread" },
+  starred: { op: "label", labelId: STARRED },
+  unstarred: { op: "unlabel", labelId: STARRED },
+} as const satisfies Record<string, Mutation>;
+export type Mark = keyof typeof MARKS;
+
+// labels.go: Type 1 is a label, Type 3 a folder. Names are not end-to-end
+// encrypted, so they come back as they are.
+export type Label = { id: string; name: string; path: string; kind: "folder" | "label" };
+
+export async function listLabels(tokens: Tokens): Promise<Label[]> {
+  const get = async (type: 1 | 3) =>
+    (await call<{ Labels: { ID: string; Name: string; Path?: string; Order: number }[] }>(tokens, "GET", "/core/v4/labels", {
+      query: new URLSearchParams({ Type: String(type) }),
+    })).Labels.sort((a, b) => a.Order - b.Order).map((l) => ({
+      id: l.ID, name: clean(l.Name), path: clean(l.Path ?? l.Name), kind: type === 3 ? ("folder" as const) : ("label" as const),
+    }));
+  return [...(await get(3)), ...(await get(1))];
 }
 
 // ---- Composing and sending ----
@@ -286,7 +330,7 @@ export type Draft = {
   subject: string;
   body: string;
   parentId?: string;
-  action?: 0 | 1;
+  action?: 0 | 1 | 2;
 };
 
 const EMAIL = /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/;
@@ -305,12 +349,13 @@ export function normalizeAddresses(list: string[]): string[] {
   return out;
 }
 
-export function sendingAddress(keys: Unlocked): AddressRing {
-  const usable = [...keys.addresses.values()]
-    .filter((r) => r.address.Status === 1 && r.address.Send === 1 && r.write)
-    .sort((a, b) => a.address.Order - b.address.Order);
-  const ring = usable[0];
-  if (!ring) throw new Error("Nenhum endereço com chave de envio aberta.");
+// Everything this server sends goes out from the owner's address, whichever
+// address received the original.
+export function sendingAddress(keys: Unlocked, owner: string): AddressRing {
+  const ring = [...keys.addresses.values()].find((r) => r.address.Email.toLowerCase() === owner.toLowerCase());
+  if (!ring?.write || ring.address.Status !== 1 || ring.address.Send !== 1) {
+    throw new Error(`O endereço ${owner} não pode enviar ou a chave dele não abriu.`);
+  }
   return ring;
 }
 
@@ -323,7 +368,7 @@ function quote(m: ApiMessage, text: string) {
 // The reply's recipients are computed here, from the parent, not taken from
 // the model: Reply-To if set, else the sender; reply-all adds To and Cc,
 // minus the owner's own addresses.
-export async function replyDraft(tokens: Tokens, keys: Unlocked, parentId: string, text: string, all: boolean): Promise<Draft> {
+export async function replyDraft(tokens: Tokens, keys: Unlocked, owner: string, parentId: string, text: string, all: boolean): Promise<Draft> {
   const parent = await getMessage(tokens, parentId);
   const own = new Set([...keys.addresses.values()].map((r) => r.address.Email.toLowerCase()));
   const primary = parent.ReplyTos && parent.ReplyTos.length > 0 ? parent.ReplyTos : [parent.Sender];
@@ -333,7 +378,7 @@ export async function replyDraft(tokens: Tokens, keys: Unlocked, parentId: strin
   if (to.length === 0) to = fromParent(parent.ToList);
   to = normalizeAddresses(to);
   cc = normalizeAddresses(cc).filter((a) => !to.some((t) => t.toLowerCase() === a.toLowerCase()));
-  const ring = keys.addresses.get(parent.AddressID)?.write ? keys.addresses.get(parent.AddressID)! : sendingAddress(keys);
+  const ring = sendingAddress(keys, owner);
   const subject = /^re:/i.test(parent.Subject) ? parent.Subject : `Re: ${parent.Subject}`;
   return {
     addressId: ring.address.ID,
@@ -345,6 +390,57 @@ export async function replyDraft(tokens: Tokens, keys: Unlocked, parentId: strin
     parentId,
     action: all ? 1 : 0,
   };
+}
+
+// Forwarding (compose.go ActionForward = 2, quote.go forwardedMessageMarker):
+// the owner's note, then the original's headers and text. The original's
+// attachments are not carried over.
+export async function forwardDraft(
+  tokens: Tokens, keys: Unlocked, owner: string, parentId: string,
+  input: { to: string[]; cc: string[]; text: string },
+): Promise<Draft> {
+  const parent = await getMessage(tokens, parentId);
+  const ring = sendingAddress(keys, owner);
+  const when = new Date(parent.Time * 1000).toISOString().slice(0, 16).replace("T", " ");
+  const header = [
+    "------- Forwarded Message -------",
+    `De: ${person(parent.Sender)}`,
+    `Data: ${when} UTC`,
+    `Assunto: ${clean(parent.Subject)}`,
+    `Para: ${parent.ToList.map(person).join(", ")}`,
+    ...(parent.CCList.length ? [`Cc: ${parent.CCList.map(person).join(", ")}`] : []),
+  ].join("\n");
+  const original = clean(await decryptBody(parent, keys)).slice(0, MAX_TEXT);
+  const subject = /^(fwd?|enc):/i.test(parent.Subject) ? parent.Subject : `Fwd: ${parent.Subject}`;
+  return {
+    addressId: ring.address.ID,
+    to: normalizeAddresses(input.to),
+    cc: normalizeAddresses(input.cc),
+    bcc: [],
+    subject: clean(subject),
+    body: `${input.text ? `${input.text}\n\n` : ""}${header}\n\n${original}`,
+    parentId,
+    action: 2,
+  };
+}
+
+// attachments.go: the data packet from /mail/v4/attachments/<id>, joined to
+// the key packets listed on the message, opened with the address keys.
+export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+
+export async function attachment(tokens: Tokens, keys: Unlocked, messageId: string, attachmentId: string) {
+  const m = await getMessage(tokens, messageId);
+  const meta = m.Attachments?.find((a) => a.ID === attachmentId);
+  if (!meta?.KeyPackets) throw new Error("Anexo não encontrado nesta mensagem.");
+  if (meta.Size > MAX_ATTACHMENT_BYTES) throw new Error(`Anexo grande demais (${Math.ceil(meta.Size / 1024 / 1024)} MB; limite 8 MB).`);
+  const data = await download(tokens, `/mail/v4/attachments/${protonId(attachmentId)}`, MAX_ATTACHMENT_BYTES + 64 * 1024);
+  const joined = new Uint8Array([...fromBase64(meta.KeyPackets), ...data]);
+  const { data: plain } = await decrypt({
+    message: await readMessage({ binaryMessage: joined }),
+    decryptionKeys: ringFor(keys, m.AddressID).read,
+    format: "binary",
+  });
+  return { name: clean(meta.Name), mimeType: meta.MIMEType || "application/octet-stream", bytes: plain as Uint8Array };
 }
 
 const PKG_INTERNAL = 1;

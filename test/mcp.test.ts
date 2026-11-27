@@ -29,7 +29,7 @@ describe("tool annotations", () => {
   it("let only confirm_ tools change anything, and keep them out of the model's reach", async () => {
     const { tools } = await (await connect()).listTools();
     const writes = tools.filter((tool) => tool.annotations?.readOnlyHint === false).map((tool) => tool.name).sort();
-    expect(writes).toEqual(["confirm_draft", "confirm_mark", "confirm_move", "confirm_send"]);
+    expect(writes).toEqual(["confirm_draft", "confirm_label", "confirm_mark", "confirm_move", "confirm_send"]);
     for (const tool of tools.filter((t) => t.name.startsWith("confirm_"))) {
       expect(tool._meta?.ui, tool.name).toMatchObject({ visibility: ["app"] });
     }
