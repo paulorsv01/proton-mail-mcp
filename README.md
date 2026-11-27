@@ -41,7 +41,7 @@ Gere um token aleatório e publique só o hash dele: `printf %s "$TOKEN" | shasu
 
 ## Plugin (Claude e ChatGPT)
 
-`plugin/` é um plugin privado com o connector, duas skills (`proton-mail` e `inbox-triage`) e o ícone. `./scripts/package-plugin.sh` gera `dist/proton-mail-claude.zip`.
+`plugin/` é um plugin privado com o connector, duas skills (`proton-mail` e `inbox-triage`) e o ícone. `./scripts/package-plugin.sh` gera `dist/proton-mail-plugin.zip`, o mesmo zip para os dois: o Claude lê `.claude-plugin/plugin.json` e `.mcp.json`, e o ChatGPT lê `plugin.json` e `mcp.json`.
 
 - **Claude:** Customize → Plugins → Add → Upload plugin, com o zip. Depois conecte o connector **proton** na aba Connectors do plugin.
 - **ChatGPT:** o connector é o custom MCP server em chatgpt.com/plugins apontando para `https://mail.example.com/mcp`, com o ícone `plugin/assets/icon.png`.
