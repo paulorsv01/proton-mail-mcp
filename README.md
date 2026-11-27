@@ -44,7 +44,7 @@ Generate a random token and publish only its hash: `printf %s "$TOKEN" | shasum 
 
 ## Plugin (Claude and ChatGPT)
 
-`plugin/` is a private plugin with the connector, two skills (`proton-mail` and `inbox-triage`) and the icon. `./scripts/package-plugin.sh` builds `dist/proton-mail-plugin.zip`, one zip for both: Claude reads `.claude-plugin/plugin.json` and `.mcp.json`, and ChatGPT reads `plugin.json` and `mcp.json`. The icon's source image, made with GPT image generation, is `plugin/assets/source/icon-generated.png`.
+`plugin/` is a private plugin with the connector, two skills (`proton-mail` and `inbox-triage`) and the icon. `./scripts/package-plugin.sh` builds `dist/proton-mail-plugin.zip` for uploads, one zip for both: Claude reads `.claude-plugin/plugin.json` and `.mcp.json`, and ChatGPT reads `plugin.json` and `mcp.json`. The icon's source image, made with GPT image generation, is `plugin/assets/source/icon-generated.png`.
 
-- **Claude:** Customize → Plugins → Add → Upload plugin, with the zip. Then connect the **proton** connector on the plugin's Connectors tab.
+- **Claude:** the repository is a marketplace (`.claude-plugin/marketplace.json`). Customize → Plugins → Add marketplace → `paulorsv01/proton-mail-mcp`, with **Sync automatically** on, then install **proton-mail**. A `git push` to main updates the plugin; no zip. Then connect the **proton** connector on the plugin's Connectors tab.
 - **ChatGPT:** the connector is the custom MCP server at chatgpt.com/plugins pointing to `https://mail.example.com/mcp`, with the icon `plugin/assets/icon.png`.
