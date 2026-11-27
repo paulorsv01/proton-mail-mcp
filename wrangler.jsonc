@@ -9,7 +9,10 @@
   "preview_urls": false,
   "upload_source_maps": false,
   "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": true } },
-  "rules": [{ "type": "Text", "globs": ["**/*.vendor.js", "**/*.asc"], "fallthrough": false }],
+  "rules": [
+    { "type": "Text", "globs": ["**/*.vendor.js", "**/*.asc"], "fallthrough": false },
+    { "type": "Data", "globs": ["**/*.png"], "fallthrough": false }
+  ],
   "kv_namespaces": [{ "binding": "OAUTH_KV" }],
   "durable_objects": { "bindings": [{ "name": "MAILBOX", "class_name": "Mailbox" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mailbox"] }],

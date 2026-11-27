@@ -93,3 +93,21 @@ describe("HTTP surface", () => {
     expect(await response.text()).toContain("as App}");
   });
 });
+
+describe("plugin identity", () => {
+  it("serves the plugin icon and favicon, and declares the icon in the server info", async () => {
+    for (const path of ["/icon.png", "/favicon.ico"]) {
+      const response = await exports.default.fetch(`${base}${path}`);
+      expect(response.status, path).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe("image/png");
+      expect(new Uint8Array(await response.arrayBuffer()).slice(1, 4)).toEqual(new TextEncoder().encode("PNG"));
+    }
+    const info = (await connect()).getServerVersion();
+    expect(info?.icons).toEqual([{ src: `${base}/icon.png`, mimeType: "image/png", sizes: ["256x256"] }]);
+  });
+
+  it("marks sending as destructive, since a sent message cannot be taken back", async () => {
+    const { tools } = await (await connect()).listTools();
+    expect(tools.find((t) => t.name === "confirm_send")?.annotations?.destructiveHint).toBe(true);
+  });
+});

@@ -38,3 +38,10 @@ Gere um token aleatório e publique só o hash dele: `printf %s "$TOKEN" | shasu
 1. Revogue a sessão "Other" em **Proton → Segurança → Sessões**.
 2. Desconecte o connector no claude.ai e no ChatGPT.
 3. Se quiser, apague o Worker no painel da Cloudflare.
+
+## Plugin (Claude e ChatGPT)
+
+`plugin/` é um plugin privado com o connector, duas skills (`proton-mail` e `inbox-triage`) e o ícone. `./scripts/package-plugin.sh` gera `dist/proton-mail-claude.zip`; com `--install-chatgpt`, também copia o plugin para `~/.codex/plugins/proton-mail` e o lista em `~/.agents/plugins/marketplace.json`.
+
+- **Claude:** Customize → Plugins → Add → Upload plugin, com o zip. Depois conecte o connector **proton** na aba Connectors do plugin.
+- **ChatGPT:** reinicie o app de desktop, abra o diretório de plugins, escolha o marketplace **Pessoal** e instale **Proton Mail**.

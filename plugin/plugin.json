@@ -1,0 +1,30 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "proton-mail",
+  "version": "0.3.0",
+  "description": "Search, read, organize, reply to, forward and send your Proton Mail, with every change confirmed on a card in the chat.",
+  "author": { "name": "Paulo Vieira", "url": "https://mail.example.com" },
+  "homepage": "https://mail.example.com",
+  "license": "UNLICENSED",
+  "keywords": ["email", "proton", "inbox"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Proton Mail",
+        "shortDescription": "Seu e-mail da Proton no chat",
+        "longDescription": "Busca, lê, organiza, responde, encaminha e envia e-mails da sua conta Proton. Toda mudança aparece num cartão e só acontece quando você clica em Confirmar.",
+        "developerName": "Paulo Vieira",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"],
+        "websiteURL": "https://mail.example.com",
+        "defaultPrompt": [
+          "O que chegou de importante na minha caixa da Proton hoje?",
+          "Procura o último e-mail da Google Play e me resume."
+        ],
+        "brandColor": "#13293D",
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/logo.png"
+      }
+    }
+  }
+}

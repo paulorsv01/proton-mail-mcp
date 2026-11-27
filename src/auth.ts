@@ -1,6 +1,7 @@
 import { AuthorizationError, CimdFetchError, type ConsentDescription, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { renderSVG } from "uqr";
 import { APP_SCRIPT_PATH } from "./card";
+import { iconResponse } from "./icons";
 import { type AuthProps, mailbox } from "./mcp";
 import appScript from "./ui/mcp-app.vendor.js";
 
@@ -156,6 +157,8 @@ async function adminPoll(request: Request): Promise<Response> {
 export const defaultHandler = {
   async fetch(request: Request, env: AuthEnv): Promise<Response> {
     const { pathname } = new URL(request.url);
+    const image = iconResponse(pathname);
+    if (image) return image;
     if (pathname === APP_SCRIPT_PATH) {
       return new Response(appScript, {
         headers: {

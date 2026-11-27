@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "proton": {
+      "type": "http",
+      "url": "https://mail.example.com/mcp"
+    }
+  }
+}
