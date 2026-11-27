@@ -49,11 +49,25 @@ type ApiMessage = {
   LabelIDs?: string[];
   Body?: string;
   MIMEType?: string;
+  Attachments?: { Name: string; MIMEType: string; Size: number }[];
 };
 
 const MAX_TEXT = 20_000;
 
-const clean = (value: string) => value.replace(/\r\n/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+// Newsletters pad their preview text with invisible characters; they cost
+// tokens and carry nothing. Blank lines are collapsed for the same reason.
+const INVISIBLE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u206a-\u206f\u3164\ufeff\uffa0]/g;
+
+export const clean = (value: string) =>
+  value
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+    .replace(INVISIBLE, "")
+    .replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/ *\n */g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 
 const person = (c: Correspondent) => (c.Name && c.Name !== c.Address ? `${c.Name} <${c.Address}>` : c.Address);
 
@@ -68,6 +82,7 @@ function summary(m: ApiMessage) {
     date: new Date(m.Time * 1000).toISOString(),
     unread: m.Unread === 1,
     attachments: m.NumAttachments,
+    ...(m.Attachments?.length ? { attachment_names: m.Attachments.map((a) => `${clean(a.Name)} (${a.MIMEType}, ${Math.ceil(a.Size / 1024)} KB)`) } : {}),
   };
 }
 
@@ -103,7 +118,8 @@ export async function search(tokens: Tokens, input: SearchInput) {
   if (input.before) q.set("End", String(day(input.before) + 86_399));
   if (input.unread !== undefined) q.set("Unread", input.unread ? "1" : "0");
   const r = await call<{ Total: number; Messages: ApiMessage[] }>(tokens, "GET", "/mail/v4/messages", { query: q });
-  return { total: r.Total, page: input.page, messages: r.Messages.map(summary) };
+  const hasMore = (input.page + 1) * input.pageSize < r.Total;
+  return { total: r.Total, page: input.page, has_more: hasMore, next_page: hasMore ? input.page + 1 : null, messages: r.Messages.map(summary) };
 }
 
 async function getMessage(tokens: Tokens, id: string): Promise<ApiMessage> {
@@ -132,17 +148,27 @@ async function decryptBody(m: ApiMessage, keys: Unlocked): Promise<string> {
 
 export function htmlToText(html: string): string {
   const hidden = new Set(["head", "script", "style", "template", "title"]);
-  const blocks = new Set(["br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "blockquote"]);
+  const blocks = new Set(["br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "table"]);
   let depth = 0;
   const parts: string[] = [];
+  // A link keeps its address after its text, so the model can tell the owner
+  // where it goes. Only web and mailto links; image links add noise.
+  const links: { href: string; start: number }[] = [];
   const parser = new Parser(
     {
-      onopentag(name) {
+      onopentag(name, attrs) {
         if (hidden.has(name)) depth++;
         else if (!depth && blocks.has(name)) parts.push("\n");
+        if (name === "a") links.push({ href: attrs.href ?? "", start: parts.length });
       },
       onclosetag(name) {
         if (hidden.has(name)) depth = Math.max(0, depth - 1);
+        if (name === "a") {
+          const link = links.pop();
+          if (depth || !link || !/^(https?:|mailto:)/i.test(link.href) || link.href.length > 200) return;
+          const label = clean(parts.slice(link.start).join(""));
+          if (label && !label.includes(link.href)) parts.push(` (${link.href})`);
+        }
       },
       ontext(text) {
         if (!depth) parts.push(text);
@@ -151,7 +177,7 @@ export function htmlToText(html: string): string {
     { decodeEntities: true },
   );
   parser.end(html);
-  return parts.join("").replace(/\n{3,}/g, "\n\n").trim();
+  return clean(parts.join(""));
 }
 
 // PGP/MIME bodies arrive as a whole MIME message. Prefer the first text/plain

@@ -28,11 +28,12 @@ export type FakeAccount = {
   addressKey: PrivateKey;
   friendKey: PrivateKey;
   requests: Captured[];
-  sent: { draft?: unknown; packages?: unknown[] };
+  sent: { draft?: unknown; drafts?: number; packages?: unknown[] };
   forkApproved: boolean;
   forkKey?: Uint8Array;
   expireAccessOnce: boolean;
   breakAddressToken: boolean;
+  expireOnRoute?: string;
   handler: (input: Request) => Promise<Response>;
 };
 
@@ -112,8 +113,9 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
         tokens = { uid: tokens.uid, access: `access-${Date.now()}`, refresh: `refresh-${Date.now()}` };
         return reply(200, { AccessToken: tokens.access, RefreshToken: tokens.refresh });
       }
-      if (bearer !== `Bearer ${tokens.access}` || (account.expireAccessOnce && route === "GET /mail/v4/messages")) {
+      if (bearer !== `Bearer ${tokens.access}` || (account.expireAccessOnce && route === "GET /mail/v4/messages") || account.expireOnRoute === route) {
         account.expireAccessOnce = false;
+        if (account.expireOnRoute === route) account.expireOnRoute = undefined;
         if (bearer === `Bearer ${tokens.access}`) tokens = { ...tokens, access: "expired" };
         return reply(401, { Code: 401, Error: "Invalid access token" });
       }
@@ -146,6 +148,7 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
         return reply(422, { Code: 33102, Error: "no keys" });
       }
       if (route === "POST /mail/v4/messages") {
+        account.sent.drafts = (account.sent.drafts ?? 0) + 1;
         account.sent.draft = body;
         return reply(200, { Message: { ID: "draft-1" } });
       }

@@ -47,6 +47,7 @@ describe("golden vectors from proton-cli v5.6.0", () => {
 describe("message text", () => {
   it("drops scripts and styles from HTML", () => {
     expect(htmlToText("<style>x{}</style><p>Oi</p><script>alert(1)</script><p>tchau</p>")).toBe("Oi\ntchau");
+    expect(htmlToText("<p>Oi\u034f\u00ad\u200b \u00a0</p><p> </p><p> </p><a href=\"https://x.example/z\">Veja</a> <a href=\"javascript:x\">nada</a>")).toBe("Oi\n\nVeja (https://x.example/z) nada");
   });
 
   it("takes the text part of a MIME body", () => {
@@ -285,5 +286,30 @@ describe("/admin, the Proton sign-in", () => {
     account.forkApproved = true;
     expect(await poll()).toEqual({ state: "done", email: account.email });
     expect(await owner().status()).toEqual({ enrolled: true, email: account.email });
+  });
+});
+
+describe("sending when the token expires halfway", () => {
+  it("does not create a second draft or send twice", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const p = await owner().prepareNew({ to: ["friend@proton.me"], cc: [], bcc: [], subject: "Oi", body: "Teste" });
+    if (!p.ok) throw new Error(p.error);
+    account.expireOnRoute = "POST /mail/v4/messages/draft-1";
+    const sent = await owner().confirm(p.value.actionId, "send", p.value.nonce);
+    expect(sent.ok).toBe(false);
+    expect(sent.ok === false && sent.error).toContain("Confira Enviados e Rascunhos");
+    expect(account.sent.drafts).toBe(1);
+    expect(account.sent.packages).toBeUndefined();
+  });
+
+  it("retries a send whose first call was refused before anything was created", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const p = await owner().prepareNew({ to: ["friend@proton.me"], cc: [], bcc: [], subject: "Oi", body: "Teste" });
+    if (!p.ok) throw new Error(p.error);
+    account.expireOnRoute = "GET /mail/v4/settings";
+    expect(await owner().confirm(p.value.actionId, "send", p.value.nonce)).toEqual({ ok: true, value: "Enviado para 1 destinatário(s)." });
+    expect(account.sent.drafts).toBe(1);
   });
 });

@@ -77,13 +77,10 @@ export function createServer(): McpServer {
     "whoami",
     {
       title: "Status da conexão",
-      description: "Shows which Proton account this connection uses and whether its session is active.",
+      description: "Checks the Proton session live and lists the account's addresses, whether each can send, and how many keys opened.",
       annotations: READ,
     },
-    async () => {
-      const status = await mailbox().status();
-      return text(status.enrolled ? `Conectado à Proton como ${status.email}.` : "Sem sessão da Proton. Ligue ENROLL_OPEN=1 e abra /admin no Worker para entrar com o QR.");
-    },
+    async () => json(await mailbox().account()),
   );
 
   server.registerTool(

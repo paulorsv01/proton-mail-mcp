@@ -81,13 +81,16 @@ export class Mailbox extends DurableObject<Env> {
 
   // A 401 about the token renews the session once (client.go renewSession);
   // a refused refresh means signing in again (sessionRefused).
-  private async withSession<T>(work: (tokens: Tokens) => Promise<T>): Promise<T> {
+  // canRetry says whether running the work again is safe: a send that already
+  // created its draft is not repeated, so a token that expires halfway can never
+  // produce a second message.
+  private async withSession<T>(work: (tokens: Tokens) => Promise<T>, canRetry: () => boolean = () => true): Promise<T> {
     const row = this.session();
     if (!row) throw new NotEnrolled();
     try {
       return await work(this.tokens(row));
     } catch (error) {
-      if (!(error instanceof ProtonError) || !error.tokenRejected) throw error;
+      if (!(error instanceof ProtonError) || !error.tokenRejected || !canRetry()) throw error;
     }
     let renewed: Tokens;
     try {
@@ -237,6 +240,22 @@ export class Mailbox extends DurableObject<Env> {
 
   // ---- Reads ----
 
+  // A live check: the session answers and the keys of every sending address open.
+  account() {
+    return this.run(async (t) => {
+      const keys = await this.unlocked(t);
+      return {
+        email: this.env.OWNER_EMAIL,
+        addresses: [...keys.addresses.values()].map((r) => ({
+          address: r.address.Email,
+          can_send: r.address.Send === 1 && Boolean(r.write),
+          keys_open: r.read.length,
+        })),
+        keys_skipped: keys.skipped.length,
+      };
+    });
+  }
+
   search(input: mail.SearchInput) {
     return this.run((t) => mail.search(t, input));
   }
@@ -329,7 +348,8 @@ export class Mailbox extends DurableObject<Env> {
       if (!timingSafeEqual(row.nonce_hash, presented)) return { ok: false as const, error: "Código de confirmação inválido." };
       this.sql.exec("UPDATE pending_actions SET status = 'executing' WHERE id = ?", id);
       try {
-        const result = await this.withSession((t) => this.execute(t, kind, row.payload, id));
+        const progress = { committed: false };
+        const result = await this.withSession((t) => this.execute(t, kind, row.payload, id, progress), () => !progress.committed);
         this.sql.exec("UPDATE pending_actions SET status = 'done', result = ? WHERE id = ?", result, id);
         return { ok: true as const, value: result };
       } catch (error) {
@@ -341,10 +361,11 @@ export class Mailbox extends DurableObject<Env> {
     });
   }
 
-  private async execute(tokens: Tokens, kind: ActionKind, payload: string, id: string): Promise<string> {
+  private async execute(tokens: Tokens, kind: ActionKind, payload: string, id: string, progress: { committed: boolean }): Promise<string> {
     if (kind === "send") {
       const draft = JSON.parse(payload) as Payloads["send"];
       const sent = await mail.send(tokens, await this.unlocked(tokens), draft, async (draftId) => {
+        progress.committed = true;
         this.sql.exec("UPDATE pending_actions SET result = ? WHERE id = ?", `rascunho ${draftId}`, id);
       });
       return `Enviado para ${sent.recipients} destinatário(s).`;
