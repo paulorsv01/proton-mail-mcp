@@ -16,7 +16,7 @@ export type CardContent = {
 
 export function cardHtml(origin: string): string {
   return `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>Confirmar</title>
+<html><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>Confirm</title>
 <style>
   body { font: 14px system-ui, sans-serif; margin: 0; padding: 12px; }
   dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 8px 0; }
@@ -25,9 +25,9 @@ export function cardHtml(origin: string): string {
   #status { margin-top: 8px; }
 </style></head>
 <body>
-<h3 id="title">Aguardando a ação…</h3>
+<h3 id="title">Waiting for the action…</h3>
 <dl id="fields"></dl>
-<button id="confirm" disabled>Confirmar</button>
+<button id="confirm" disabled>Confirm</button>
 <div id="status"></div>
 <script type="module">
   import { App } from ${JSON.stringify(origin + APP_SCRIPT_PATH)};
@@ -40,7 +40,7 @@ export function cardHtml(origin: string): string {
     const meta = result._meta ?? globalThis.openai?.toolResponseMetadata;
     const nonce = meta?.[${JSON.stringify(NONCE_META_KEY)}];
     if (!sc || typeof sc.actionId !== "string") {
-      $("status").textContent = "Resultado sem ação para confirmar.";
+      $("status").textContent = "This result has no action to confirm.";
       return;
     }
     $("title").textContent = String(sc.title);
@@ -49,7 +49,7 @@ export function cardHtml(origin: string): string {
       Object.assign(document.createElement("dd"), { textContent: String(f.value) }),
     ]));
     if (typeof nonce !== "string") {
-      $("status").textContent = "O cliente não entregou o código de confirmação ao cartão.";
+      $("status").textContent = "The client did not pass the confirmation code to this card.";
       return;
     }
     pending = { tool: String(sc.confirmTool), args: { actionId: sc.actionId, nonce } };
@@ -58,15 +58,15 @@ export function cardHtml(origin: string): string {
   $("confirm").onclick = async () => {
     if (!pending) return;
     $("confirm").disabled = true;
-    $("status").textContent = "Enviando…";
+    $("status").textContent = "Working…";
     try {
       const result = await app.callServerTool({ name: pending.tool, arguments: pending.args });
-      $("status").textContent = result.content?.[0]?.text ?? (result.isError ? "Falhou." : "Feito.");
+      $("status").textContent = result.content?.[0]?.text ?? (result.isError ? "Failed." : "Done.");
       pending = null;
     } catch (error) {
       // The request may not have reached the server; the server refuses a
       // second execution, so asking again is safe.
-      $("status").textContent = "Sem resposta do servidor (" + String(error?.message ?? error) + "). Pode tentar de novo.";
+      $("status").textContent = "No answer from the server (" + String(error?.message ?? error) + "). You can try again.";
       $("confirm").disabled = false;
     }
   };

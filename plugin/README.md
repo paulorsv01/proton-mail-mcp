@@ -1,14 +1,14 @@
-# Proton Mail (plugin pessoal)
+# Proton Mail (personal plugin)
 
-Plugin privado para o claude.ai e o ChatGPT que conecta ao servidor MCP em `https://mail.example.com/mcp` e traz duas skills.
+A private plugin for Claude and ChatGPT. It connects to the MCP server at `https://mail.example.com/mcp` and adds two skills.
 
-## Usar
+## Use it
 
-Instale o plugin e conecte o connector **proton**. Na autorização, cole o token do dono. Depois peça, por exemplo, "o que chegou de importante hoje?" ou "responde o último e-mail da loja". Para mudar qualquer coisa (enviar, responder, encaminhar, mover, marcar, etiquetar), o Claude ou o ChatGPT mostra um cartão no chat, e nada acontece até você clicar em **Confirmar**.
+Install the plugin and connect its **proton** connector, pasting the owner token on the authorization page. Then ask, for example, "what important mail arrived today?" or "reply to the shop's last e-mail". To change anything (send, reply, forward, move, mark, label), the assistant shows a card in the chat, and nothing happens until you click **Confirm**.
 
-- `skills/proton-mail`: como buscar, ler e preparar mudanças.
-- `skills/inbox-triage`: resumo e triagem da caixa de entrada.
+- `skills/proton-mail`: how to search, read and prepare changes.
+- `skills/inbox-triage`: an inbox summary and triage.
 
-## Dados
+## Data
 
-O conteúdo dos e-mails passa pelo seu Worker na Cloudflare (`mail.example.com`) e vai para o cliente que você conectou. A sessão da Proton fica no Durable Object do Worker. O plugin em si não guarda nada.
+E-mail content passes through your Cloudflare Worker (`mail.example.com`) to the client you connected. The Proton session lives in the Worker's Durable Object. The plugin itself stores nothing.

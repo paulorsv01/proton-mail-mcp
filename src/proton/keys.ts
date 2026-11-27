@@ -54,12 +54,12 @@ async function openKey(armored: string, passphrase: string): Promise<PrivateKey 
   try {
     locked = await readPrivateKey({ armoredKey: armored });
   } catch (error) {
-    return `não legível: ${reason(error)}`;
+    return `unreadable: ${reason(error)}`;
   }
   try {
     return await decryptKey({ privateKey: locked, passphrase });
   } catch (error) {
-    return `não abriu: ${reason(error)}`;
+    return `did not unlock: ${reason(error)}`;
   }
 }
 
@@ -105,7 +105,7 @@ export async function unlock(user: ApiUser, addresses: ApiAddress[], keyPassword
     else userKeys.push(opened);
   }
   if (userKeys.length === 0) {
-    throw new Error(`Nenhuma chave de usuário abriu (${skipped.map((s) => s.reason).join("; ")}).`);
+    throw new Error(`No user key unlocked (${skipped.map((s) => s.reason).join("; ")}).`);
   }
 
   const rings = new Map<string, AddressRing>();

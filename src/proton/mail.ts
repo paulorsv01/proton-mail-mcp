@@ -131,7 +131,7 @@ async function getMessage(tokens: Tokens, id: string): Promise<ApiMessage> {
 
 function ringFor(keys: Unlocked, addressId: string): AddressRing {
   const ring = keys.addresses.get(addressId);
-  if (!ring || ring.read.length === 0) throw new Error("Nenhuma chave aberta para o endereço desta mensagem.");
+  if (!ring || ring.read.length === 0) throw new Error("No unlocked key for this message's address.");
   return ring;
 }
 
@@ -267,7 +267,7 @@ type BatchResponse = { Responses?: { ID: string; Response: { Code: number; Error
 
 async function batch(tokens: Tokens, path: string, ids: string[], fields: Record<string, unknown> = {}) {
   const r = await call<BatchResponse>(tokens, "PUT", path, { body: { ...fields, IDs: ids } });
-  const refused = (r.Responses ?? []).filter((x) => x.Response.Code !== 1000).map((x) => ({ id: x.ID, reason: x.Response.Error ?? "recusado" }));
+  const refused = (r.Responses ?? []).filter((x) => x.Response.Code !== 1000).map((x) => ({ id: x.ID, reason: x.Response.Error ?? "refused" }));
   return { changed: ids.length - refused.length, refused };
 }
 
@@ -340,7 +340,7 @@ export function normalizeAddresses(list: string[]): string[] {
   const out: string[] = [];
   for (const raw of list) {
     const value = raw.trim();
-    if (!EMAIL.test(value)) throw new Error(`Endereço inválido: ${value}`);
+    if (!EMAIL.test(value)) throw new Error(`Invalid address: ${value}`);
     const key = value.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -354,7 +354,7 @@ export function normalizeAddresses(list: string[]): string[] {
 export function sendingAddress(keys: Unlocked, owner: string): AddressRing {
   const ring = [...keys.addresses.values()].find((r) => r.address.Email.toLowerCase() === owner.toLowerCase());
   if (!ring?.write || ring.address.Status !== 1 || ring.address.Send !== 1) {
-    throw new Error(`O endereço ${owner} não pode enviar ou a chave dele não abriu.`);
+    throw new Error(`The address ${owner} cannot send, or its key did not unlock.`);
   }
   return ring;
 }
@@ -362,7 +362,7 @@ export function sendingAddress(keys: Unlocked, owner: string): AddressRing {
 function quote(m: ApiMessage, text: string) {
   const when = new Date(m.Time * 1000).toISOString().slice(0, 16).replace("T", " ");
   const quoted = clean(text).slice(0, MAX_TEXT).split("\n").map((line) => `> ${line}`).join("\n");
-  return `\n\nEm ${when} UTC, ${person(m.Sender)} escreveu:\n${quoted}`;
+  return `\n\nOn ${when} UTC, ${person(m.Sender)} wrote:\n${quoted}`;
 }
 
 // The reply's recipients are computed here, from the parent, not taken from
@@ -404,10 +404,10 @@ export async function forwardDraft(
   const when = new Date(parent.Time * 1000).toISOString().slice(0, 16).replace("T", " ");
   const header = [
     "------- Forwarded Message -------",
-    `De: ${person(parent.Sender)}`,
-    `Data: ${when} UTC`,
-    `Assunto: ${clean(parent.Subject)}`,
-    `Para: ${parent.ToList.map(person).join(", ")}`,
+    `From: ${person(parent.Sender)}`,
+    `Date: ${when} UTC`,
+    `Subject: ${clean(parent.Subject)}`,
+    `To: ${parent.ToList.map(person).join(", ")}`,
     ...(parent.CCList.length ? [`Cc: ${parent.CCList.map(person).join(", ")}`] : []),
   ].join("\n");
   const original = clean(await decryptBody(parent, keys)).slice(0, MAX_TEXT);
@@ -431,8 +431,8 @@ export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 export async function attachment(tokens: Tokens, keys: Unlocked, messageId: string, attachmentId: string) {
   const m = await getMessage(tokens, messageId);
   const meta = m.Attachments?.find((a) => a.ID === attachmentId);
-  if (!meta?.KeyPackets) throw new Error("Anexo não encontrado nesta mensagem.");
-  if (meta.Size > MAX_ATTACHMENT_BYTES) throw new Error(`Anexo grande demais (${Math.ceil(meta.Size / 1024 / 1024)} MB; limite 8 MB).`);
+  if (!meta?.KeyPackets) throw new Error("Attachment not found in this message.");
+  if (meta.Size > MAX_ATTACHMENT_BYTES) throw new Error(`Attachment too large (${Math.ceil(meta.Size / 1024 / 1024)} MB; the limit is 8 MB).`);
   const data = await download(tokens, `/mail/v4/attachments/${protonId(attachmentId)}`, MAX_ATTACHMENT_BYTES + 64 * 1024);
   const joined = new Uint8Array([...fromBase64(meta.KeyPackets), ...data]);
   const { data: plain } = await decrypt({
@@ -461,7 +461,7 @@ async function planRecipient(tokens: Tokens, email: string, signExternal: boolea
     query: new URLSearchParams({ Email: email }),
   });
   if (contacts.ContactEmails.some((c) => c.Defaults !== 1)) {
-    throw new RecipientRefused(`O contato ${email} tem configurações próprias de envio (chave ou criptografia). Envie pelo app da Proton.`);
+    throw new RecipientRefused(`The contact ${email} has its own sending settings (key or encryption). Send it from the Proton app.`);
   }
   let keys: { Address?: { Keys: ApiPublicKey[] }; Unverified?: { Keys: ApiPublicKey[] } };
   try {
@@ -474,10 +474,10 @@ async function planRecipient(tokens: Tokens, email: string, signExternal: boolea
   const proton = keys.Address?.Keys.find(capable) ?? keys.Unverified?.Keys.find((k) => (k.Source ?? 0) === 0 && capable(k));
   if (proton) return { email, kind: PKG_INTERNAL, key: await readKey({ armoredKey: proton.PublicKey }) };
   if (keys.Unverified?.Keys.some(capable)) {
-    throw new RecipientRefused(`${email} publica uma chave PGP própria. Envie pelo app da Proton.`);
+    throw new RecipientRefused(`${email} publishes its own PGP key. Send it from the Proton app.`);
   }
   if (signExternal) {
-    throw new RecipientRefused(`Sua conta assina mensagens externas, e este servidor não monta PGP/MIME. ${email} não foi enviado.`);
+    throw new RecipientRefused(`Your account signs external messages, and this server does not build PGP/MIME. Nothing was sent to ${email}.`);
   }
   return { email, kind: PKG_CLEAR };
 }
@@ -493,7 +493,7 @@ export const MAX_RECIPIENTS = 15;
 
 function writeRing(keys: Unlocked, draft: Draft): AddressRing & { write: PrivateKey } {
   const ring = keys.addresses.get(draft.addressId);
-  if (!ring?.write) throw new Error("A chave de envio do endereço não está aberta.");
+  if (!ring?.write) throw new Error("The address's sending key is not unlocked.");
   return ring as AddressRing & { write: PrivateKey };
 }
 
@@ -524,8 +524,8 @@ export async function saveDraft(tokens: Tokens, keys: Unlocked, draft: Draft): P
 export async function send(tokens: Tokens, keys: Unlocked, draft: Draft, onDraftCreated: (id: string) => Promise<void>): Promise<SendResult> {
   const writeKey = writeRing(keys, draft).write;
   const all = [...draft.to, ...draft.cc, ...draft.bcc];
-  if (all.length === 0) throw new Error("A mensagem não tem destinatários.");
-  if (all.length > MAX_RECIPIENTS) throw new Error(`No máximo ${MAX_RECIPIENTS} destinatários por mensagem.`);
+  if (all.length === 0) throw new Error("The message has no recipients.");
+  if (all.length > MAX_RECIPIENTS) throw new Error(`At most ${MAX_RECIPIENTS} recipients per message.`);
 
   const settings = await call<{ MailSettings: { Sign: number } }>(tokens, "GET", "/mail/v4/settings");
   const plans: Plan[] = [];

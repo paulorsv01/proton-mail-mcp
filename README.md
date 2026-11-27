@@ -1,47 +1,47 @@
 # proton-mail-mcp
 
-Um servidor MCP remoto e pessoal para a Proton Mail. Roda no Cloudflare Workers Free e serve de connector no claude.ai e no ChatGPT.
+A personal remote MCP server for Proton Mail. It runs on Cloudflare Workers Free and serves as a connector for claude.ai and ChatGPT.
 
-## Como funciona
+## How it works
 
-- **Conectar:** o claude.ai ou o ChatGPT abre `/authorize`, e você cola o **token do dono**. O Worker guarda só o SHA-256 dele (secret `OWNER_TOKEN_SHA256`). Só redirects do `claude.ai` e do `chatgpt.com` recebem token.
-- **Entrar na Proton:** a página `/admin` só existe com o secret `ENROLL_OPEN=1`; sem ele, responde 404. Ela pede o token e mostra um QR para o app da Proton (**Configurações → Entrar em outro dispositivo**). O Worker só aceita a conta `OWNER_EMAIL`. Depois de entrar, apague `ENROLL_OPEN`.
-- **Sessão:** o Durable Object `Mailbox` guarda a sessão da Proton e a senha das chaves cifrada com a chave que a Proton guarda para essa sessão (local key, como a proton-cli). Revogar a sessão no painel da Proton inutiliza o que está guardado.
-- **Leitura sem aprovação:**
-  - `search_mail` (pastas do sistema ou as suas, por `folder_id`)
-  - `read_mail` (com a lista de anexos) e `read_thread`
-  - `get_attachment`: imagem, texto ou arquivo (PDF), até 8 MB
-  - `list_folders`: suas pastas e etiquetas
-  - `whoami`: confere a sessão e as chaves ao vivo
-- **Mudanças só com clique:**
-  - `prepare_send`, `prepare_reply`, `prepare_forward`, `prepare_draft`, `prepare_move`, `prepare_mark` (lida, não lida, estrela) e `prepare_label` não mudam nada. Mover, marcar e etiquetar valem para mensagens ou conversas inteiras. Tudo sai de `OWNER_EMAIL` na Proton. Elas mostram um cartão no chat.
-  - O botão **Confirmar** chama `confirm_*` com um código de uso único. Uma ação nunca roda duas vezes.
-- **Envio:** texto puro, para endereços da Proton (com criptografia ponta a ponta) e externos simples.
-  - É recusado quando o contato tem configuração própria, o destinatário publica chave PGP ou a conta assina mensagens externas.
-  - "Apagar" é sempre mover para a Lixeira.
+- **Connect:** claude.ai or ChatGPT opens `/authorize`, and you paste the **owner token**. The Worker keeps only its SHA-256 (secret `OWNER_TOKEN_SHA256`). Only redirects to `claude.ai` and `chatgpt.com` receive a token.
+- **Sign in to Proton:** `/admin` exists only while the secret `ENROLL_OPEN=1` is set; otherwise it answers 404. It asks for the token and shows a QR code for the Proton app (**Settings → Sign in on another device**). The Worker accepts only the `OWNER_EMAIL` account. Delete `ENROLL_OPEN` after signing in.
+- **Session:** the `Mailbox` Durable Object holds the Proton session and the key password, encrypted with the key Proton keeps for that session (local key, as in proton-cli). Revoking the session in Proton makes what is stored useless.
+- **Reads, no approval:**
+  - `search_mail` (system folders, or your own through `folder_id`)
+  - `read_mail` (with the attachment list) and `read_thread`
+  - `get_attachment`: image, text or file (PDF), up to 8 MB
+  - `list_folders`: your folders and labels
+  - `whoami`: checks the session and keys live
+- **Changes, only with a click:**
+  - `prepare_send`, `prepare_reply`, `prepare_forward`, `prepare_draft`, `prepare_move`, `prepare_mark` (read, unread, star) and `prepare_label` change nothing in Proton; they show a card in the chat. Moves, marks and labels apply to messages or whole threads. Everything is sent from `OWNER_EMAIL`.
+  - The card's **Confirm** button calls `confirm_*` with a single-use code. An action never runs twice.
+- **Sending:** plain text, to Proton addresses (end-to-end encrypted) and simple external addresses.
+  - Refused when the contact has its own settings, the recipient publishes a PGP key, or the account signs external messages.
+  - "Delete" always means moving to Trash.
 
-O protocolo segue a [proton-cli v5.6.0](https://github.com/roman-16/proton-cli/tree/v5.6.0). A API da Proton não é oficial para terceiros.
+The protocol follows [proton-cli v5.6.0](https://github.com/roman-16/proton-cli/tree/v5.6.0). Proton's API is not official for third parties.
 
-## Rodar
+## Run
 
 ```sh
 npm install
-npm test              # 30 testes no workerd, com vetores da proton-cli e uma Proton simulada
+npm test              # workerd tests, with proton-cli vectors and a simulated Proton
 npm run build         # dry run
 npm run vendor && npx wrangler deploy
 ```
 
-Gere um token aleatório e publique só o hash dele: `printf %s "$TOKEN" | shasum -a 256 | cut -d" " -f1 | npx wrangler secret put OWNER_TOKEN_SHA256`. Abra e feche o `/admin` com `printf 1 | npx wrangler secret put ENROLL_OPEN` e `npx wrangler secret delete ENROLL_OPEN`. Para testes locais, os dois ficam em `.dev.vars`.
+Generate a random token and publish only its hash: `printf %s "$TOKEN" | shasum -a 256 | cut -d" " -f1 | npx wrangler secret put OWNER_TOKEN_SHA256`. Open and close `/admin` with `printf 1 | npx wrangler secret put ENROLL_OPEN` and `npx wrangler secret delete ENROLL_OPEN`. For local tests, both live in `.dev.vars`.
 
-## Desligar
+## Shut down
 
-1. Revogue a sessão "Other" em **Proton → Segurança → Sessões**.
-2. Desconecte o connector no claude.ai e no ChatGPT.
-3. Se quiser, apague o Worker no painel da Cloudflare.
+1. Revoke the "Other" session in **Proton → Security → Sessions**.
+2. Disconnect the connector in claude.ai and ChatGPT.
+3. Optionally, delete the Worker in the Cloudflare dashboard.
 
-## Plugin (Claude e ChatGPT)
+## Plugin (Claude and ChatGPT)
 
-`plugin/` é um plugin privado com o connector, duas skills (`proton-mail` e `inbox-triage`) e o ícone. `./scripts/package-plugin.sh` gera `dist/proton-mail-plugin.zip`, o mesmo zip para os dois: o Claude lê `.claude-plugin/plugin.json` e `.mcp.json`, e o ChatGPT lê `plugin.json` e `mcp.json`.
+`plugin/` is a private plugin with the connector, two skills (`proton-mail` and `inbox-triage`) and the icon. `./scripts/package-plugin.sh` builds `dist/proton-mail-plugin.zip`, one zip for both: Claude reads `.claude-plugin/plugin.json` and `.mcp.json`, and ChatGPT reads `plugin.json` and `mcp.json`. The icon's source image, made with GPT image generation, is `plugin/assets/source/icon-generated.png`.
 
-- **Claude:** Customize → Plugins → Add → Upload plugin, com o zip. Depois conecte o connector **proton** na aba Connectors do plugin.
-- **ChatGPT:** o connector é o custom MCP server em chatgpt.com/plugins apontando para `https://mail.example.com/mcp`, com o ícone `plugin/assets/icon.png`.
+- **Claude:** Customize → Plugins → Add → Upload plugin, with the zip. Then connect the **proton** connector on the plugin's Connectors tab.
+- **ChatGPT:** the connector is the custom MCP server at chatgpt.com/plugins pointing to `https://mail.example.com/mcp`, with the icon `plugin/assets/icon.png`.

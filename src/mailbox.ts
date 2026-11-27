@@ -30,7 +30,7 @@ type ActionRow = { kind: string; payload: string; nonce_hash: string; status: st
 
 class NotEnrolled extends Error {
   constructor() {
-    super("A sessão da Proton não existe ou expirou. Ligue ENROLL_OPEN=1, abra /admin no Worker e escaneie o QR com o app da Proton.");
+    super("There is no Proton session, or it expired. Set ENROLL_OPEN=1, open /admin on the Worker and scan the QR code with the Proton app.");
   }
 }
 
@@ -132,10 +132,10 @@ export class Mailbox extends DurableObject<Env> {
         rememberHumanVerification(error.hv.token);
         const url = verifyUrl(error.hv);
         return url
-          ? `A Proton pediu verificação humana. Abra ${url}, resolva o captcha e repita o pedido.`
-          : "A Proton pediu uma verificação que só pode ser feita no app ou no site da Proton.";
+          ? `Proton asked for human verification. Open ${url}, solve the CAPTCHA and ask again.`
+          : "Proton asked for a verification that can only be done in the Proton app or website.";
       }
-      return `A Proton recusou o pedido (HTTP ${error.status}, código ${error.code}): ${error.message}`;
+      return `Proton refused the request (HTTP ${error.status}, code ${error.code}): ${error.message}`;
     }
     return error instanceof Error ? error.message : "Erro inesperado.";
   }
@@ -169,10 +169,10 @@ export class Mailbox extends DurableObject<Env> {
   async pollEnrollment(enrollId: string): Promise<EnrollStep> {
     return this.serial(async () => {
       const row = this.sql.exec<EnrollRow>("SELECT selector, fork_key, anon, expires_at FROM enrollments WHERE id = ?", enrollId).toArray()[0];
-      if (!row) return { state: "failed", reason: "Este QR não existe mais. Recarregue a página." };
+      if (!row) return { state: "failed", reason: "This QR code no longer exists. Reload the page." };
       if (row.expires_at < Date.now()) {
         this.sql.exec("DELETE FROM enrollments WHERE id = ?", enrollId);
-        return { state: "failed", reason: "O QR expirou. Recarregue a página." };
+        return { state: "failed", reason: "The QR code expired. Reload the page." };
       }
       const anon = JSON.parse(row.anon) as Tokens;
       let approved: { UID: string; AccessToken: string; RefreshToken: string; Payload: string };
@@ -209,18 +209,18 @@ export class Mailbox extends DurableObject<Env> {
       return { state: "failed", reason };
     };
     if (!addresses.some((a) => a.Email.toLowerCase() === owner)) {
-      return refuse(`Esta conta da Proton não é ${this.env.OWNER_EMAIL}. A sessão foi encerrada.`);
+      return refuse(`This Proton account is not ${this.env.OWNER_EMAIL}. The session was ended.`);
     }
     const previous = this.session();
-    if (previous && previous.user_id !== user.ID) return refuse("Este servidor já está ligado a outra conta da Proton.");
+    if (previous && previous.user_id !== user.ID) return refuse("This server is already linked to another Proton account.");
     const keyPassword = await openForkPayload(forkKey, payload);
-    if (!keyPassword) return refuse("O app aprovou sem liberar as chaves. Tente de novo pelo app da Proton no celular.");
+    if (!keyPassword) return refuse("The app approved without releasing the keys. Try again from the Proton app on your phone.");
     const opened = await unlock(user, addresses, keyPassword);
     const ownRing = [...opened.addresses.values()].find((r) => r.address.Email.toLowerCase() === owner);
     if (!ownRing?.write || ownRing.read.length === 0) {
       const why = opened.skipped.filter((s) => s.owner.toLowerCase() === owner).map((s) => s.reason).join("; ");
       console.log(JSON.stringify({ event: "enroll_keys_failed", skipped: opened.skipped }));
-      return refuse(`As chaves de ${this.env.OWNER_EMAIL} não abriram${why ? ` (${why})` : ""}. Nada foi guardado.`);
+      return refuse(`The keys of ${this.env.OWNER_EMAIL} did not unlock${why ? ` (${why})` : ""}. Nothing was stored.`);
     }
     const clientKey = crypto.getRandomValues(new Uint8Array(32));
     await call(tokens, "PUT", LOCAL_KEY_PATH, { body: { Key: toBase64(clientKey) } });
@@ -305,7 +305,7 @@ export class Mailbox extends DurableObject<Env> {
       const keys = await this.unlocked(t);
       const draft = await mail.forwardDraft(t, keys, this.env.OWNER_EMAIL, parentId, input);
       const fields = draftFields(this.env.OWNER_EMAIL, draft);
-      fields.push({ label: "Anexos", value: "Os anexos do original não vão junto." });
+      fields.push({ label: "Attachments", value: "The original's attachments are not included." });
       return this.prepare("send", draft, fields);
     });
   }
@@ -318,32 +318,32 @@ export class Mailbox extends DurableObject<Env> {
       let name = target;
       if (!labelId) {
         const folder = (await mail.listLabels(t)).find((l) => l.kind === "folder" && l.id === target);
-        if (!folder) throw new Error("Pasta desconhecida. Use list_folders para ver os IDs.");
+        if (!folder) throw new Error("Unknown folder. Use list_folders for the IDs.");
         labelId = folder.id;
         name = folder.path;
       }
-      const change: Change = { scope, ids, mutation: { op: "label", labelId }, summary: `movida(s) para ${name}` };
-      return this.prepare("move", change, [{ label: "Destino", value: name }, ...(await this.describe(t, scope, ids))]);
+      const change: Change = { scope, ids, mutation: { op: "label", labelId }, summary: `moved to ${name}` };
+      return this.prepare("move", change, [{ label: "Destination", value: name }, ...(await this.describe(t, scope, ids))]);
     });
   }
 
   prepareMark(scope: mail.Scope, ids: string[], state: mail.Mark) {
     return this.run(async (t) => {
-      const names = { read: "lida", unread: "não lida", starred: "com estrela", unstarred: "sem estrela" } as const;
-      const change: Change = { scope, ids, mutation: mail.MARKS[state], summary: `marcada(s) como ${names[state]}` };
-      return this.prepare("mark", change, [{ label: "Marcar como", value: names[state] }, ...(await this.describe(t, scope, ids))]);
+      const names = { read: "read", unread: "unread", starred: "starred", unstarred: "unstarred" } as const;
+      const change: Change = { scope, ids, mutation: mail.MARKS[state], summary: `marked ${names[state]}` };
+      return this.prepare("mark", change, [{ label: "Mark as", value: names[state] }, ...(await this.describe(t, scope, ids))]);
     });
   }
 
   prepareLabel(scope: mail.Scope, ids: string[], labelId: string, add: boolean) {
     return this.run(async (t) => {
       const label = (await mail.listLabels(t)).find((l) => l.kind === "label" && l.id === labelId);
-      if (!label) throw new Error("Etiqueta desconhecida. Use list_folders para ver os IDs.");
+      if (!label) throw new Error("Unknown label. Use list_folders for the IDs.");
       const change: Change = {
         scope, ids, mutation: { op: add ? "label" : "unlabel", labelId },
-        summary: add ? `com a etiqueta ${label.path}` : `sem a etiqueta ${label.path}`,
+        summary: add ? `labelled ${label.path}` : `unlabelled ${label.path}`,
       };
-      const fields = [{ label: add ? "Adicionar etiqueta" : "Remover etiqueta", value: label.path }, ...(await this.describe(t, scope, ids))];
+      const fields = [{ label: add ? "Add label" : "Remove label", value: label.path }, ...(await this.describe(t, scope, ids))];
       return this.prepare("label", change, fields);
     });
   }
@@ -355,13 +355,13 @@ export class Mailbox extends DurableObject<Env> {
     for (const id of ids.slice(0, 10)) {
       if (scope === "conversations") {
         const r = await call<{ Conversation: { Subject: string; NumMessages: number } }>(tokens, "GET", `/mail/v4/conversations/${protonId(id)}`);
-        fields.push({ label: "Conversa", value: `${r.Conversation.Subject} (${r.Conversation.NumMessages} mensagens)` });
+        fields.push({ label: "Thread", value: `${r.Conversation.Subject} (${r.Conversation.NumMessages} messages)` });
       } else {
         const r = await call<{ Message: { Subject: string; Sender: { Address: string } } }>(tokens, "GET", `/mail/v4/messages/${protonId(id)}`);
-        fields.push({ label: "Mensagem", value: `${r.Message.Sender.Address}: ${r.Message.Subject}` });
+        fields.push({ label: "Message", value: `${r.Message.Sender.Address}: ${r.Message.Subject}` });
       }
     }
-    if (ids.length > 10) fields.push({ label: "E mais", value: `${ids.length - 10}` });
+    if (ids.length > 10) fields.push({ label: "And more", value: `${ids.length - 10}` });
     return fields;
   }
 
@@ -385,11 +385,11 @@ export class Mailbox extends DurableObject<Env> {
       const row = this.sql.exec<ActionRow>(
         "SELECT kind, payload, nonce_hash, status, expires_at FROM pending_actions WHERE id = ?", id,
       ).toArray()[0];
-      if (!row) return { ok: false as const, error: "Ação desconhecida." };
-      if (row.kind !== kind) return { ok: false as const, error: "Esta confirmação não serve para esta ação." };
-      if (row.status !== "pending") return { ok: false as const, error: "Esta ação já foi confirmada." };
-      if (row.expires_at < Date.now()) return { ok: false as const, error: "A ação expirou. Peça para prepará-la de novo." };
-      if (!timingSafeEqual(row.nonce_hash, presented)) return { ok: false as const, error: "Código de confirmação inválido." };
+      if (!row) return { ok: false as const, error: "Unknown action." };
+      if (row.kind !== kind) return { ok: false as const, error: "This confirmation does not belong to this action." };
+      if (row.status !== "pending") return { ok: false as const, error: "This action was already confirmed." };
+      if (row.expires_at < Date.now()) return { ok: false as const, error: "The action expired. Ask to prepare it again." };
+      if (!timingSafeEqual(row.nonce_hash, presented)) return { ok: false as const, error: "Invalid confirmation code." };
       this.sql.exec("UPDATE pending_actions SET status = 'executing' WHERE id = ?", id);
       try {
         const progress = { committed: false };
@@ -399,7 +399,7 @@ export class Mailbox extends DurableObject<Env> {
       } catch (error) {
         const message = this.explain(error);
         this.sql.exec("UPDATE pending_actions SET status = 'failed', result = ? WHERE id = ?", message, id);
-        const hint = kind === "send" ? " Confira Enviados e Rascunhos no app da Proton antes de tentar de novo." : "";
+        const hint = kind === "send" ? " Check Sent and Drafts in the Proton app before trying again." : "";
         return { ok: false as const, error: message + hint };
       }
     });
@@ -412,25 +412,25 @@ export class Mailbox extends DurableObject<Env> {
         progress.committed = true;
         this.sql.exec("UPDATE pending_actions SET result = ? WHERE id = ?", `rascunho ${draftId}`, id);
       });
-      return `Enviado para ${sent.recipients} destinatário(s).`;
+      return `Sent to ${sent.recipients} recipient(s).`;
     }
     if (kind === "draft") {
       const draft = JSON.parse(payload) as Payloads["draft"];
       await mail.saveDraft(tokens, await this.unlocked(tokens), draft);
-      return "Rascunho salvo na pasta Rascunhos da Proton.";
+      return "Draft saved in Proton's Drafts folder.";
     }
     const change = JSON.parse(payload) as Change;
     const r = await mail.mutate(tokens, change.scope, change.ids, change.mutation);
-    const noun = change.scope === "conversations" ? "conversa(s)" : "mensagem(ns)";
-    return `${r.changed} ${noun} ${change.summary}.${r.refused.length ? ` ${r.refused.length} recusada(s) pela Proton.` : ""}`;
+    const noun = change.scope === "conversations" ? "thread(s)" : "message(s)";
+    return `${r.changed} ${noun} ${change.summary}.${r.refused.length ? ` ${r.refused.length} refused by Proton.` : ""}`;
   }
 }
 
 function draftFields(from: string, d: mail.Draft): Field[] {
-  const fields: Field[] = [{ label: "De", value: from }, { label: "Para", value: d.to.join(", ") }];
+  const fields: Field[] = [{ label: "From", value: from }, { label: "To", value: d.to.join(", ") }];
   if (d.cc.length) fields.push({ label: "Cc", value: d.cc.join(", ") });
-  if (d.bcc.length) fields.push({ label: "Cco", value: d.bcc.join(", ") });
-  fields.push({ label: "Assunto", value: d.subject }, { label: "Mensagem", value: d.body });
+  if (d.bcc.length) fields.push({ label: "Bcc", value: d.bcc.join(", ") });
+  fields.push({ label: "Subject", value: d.subject }, { label: "Message", value: d.body });
   return fields;
 }
 

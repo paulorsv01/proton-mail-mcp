@@ -9,15 +9,15 @@ description: Summarize and triage the owner's Proton inbox. Use when the user as
 
    Done when you have the unread list, or you report that the inbox has no unread mail.
 2. Group the messages into three buckets from sender and subject, reading a message with `read_mail` only when its subject leaves the bucket unclear:
-   - **Precisa de você**: people writing to the owner, bills and deadlines, account or security notices.
-   - **Para ler depois**: newsletters and updates the owner may want.
-   - **Pode arquivar**: receipts already paid, promotions, automated notifications.
+   - **Needs you**: people writing to the owner, bills and deadlines, account or security notices.
+   - **Read later**: newsletters and updates the owner may want.
+   - **Can archive**: receipts already paid, promotions, automated notifications.
 
    Done when every unread message is in exactly one bucket.
-3. Reply with the three buckets, one line per message (sender, subject, local date), "Precisa de você" first, and one sentence on why each item there matters.
+3. Reply with the three buckets, one line per message (sender, subject, local date), "Needs you" first, and one sentence on why each item there matters.
 4. Offer the next step, and run it only when the user says so:
-   - mark "Pode arquivar" as read and archive it, with one `prepare_mark` and one `prepare_move` per 25 messages;
-   - draft replies for "Precisa de você" with `prepare_reply`, one card per reply.
+   - mark "Can archive" as read and archive it, with one `prepare_mark` and one `prepare_move` per 25 messages;
+   - draft replies for "Needs you" with `prepare_reply`, one card per reply.
 
    Done when the user has the summary and the offer; any change waits for the cards to be confirmed.
 

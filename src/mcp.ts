@@ -41,7 +41,7 @@ function card(outcome: Outcome<Prepared>, kind: ActionKind, title: string) {
   const p = outcome.value;
   const content: CardContent = { actionId: p.actionId, confirmTool: `confirm_${kind}`, title, fields: p.fields, expiresAt: p.expiresAt };
   return {
-    ...text(`${title}: preparado. Nada acontece até o dono clicar em Confirmar no cartão. Mostre ao dono o que está no cartão; não repita a chamada.`),
+    ...text(`${title}: prepared. Nothing happens until the owner clicks Confirm on the card. Tell the owner what the card shows; do not call this again.`),
     structuredContent: content,
     _meta: { [NONCE_META_KEY]: p.nonce },
   };
@@ -84,7 +84,7 @@ export function createServer(): McpServer {
   server.registerTool(
     "whoami",
     {
-      title: "Status da conexão",
+      title: "Connection status",
       description: "Checks the Proton session live and lists the account's addresses, whether each can send, and how many keys opened.",
       annotations: READ,
     },
@@ -94,7 +94,7 @@ export function createServer(): McpServer {
   server.registerTool(
     "search_mail",
     {
-      title: "Buscar e-mails",
+      title: "Search mail",
       description:
         "Lists messages in a folder, newest first, filtered by Proton's metadata search (keyword, sender, recipient, subject, dates). " +
         "Bodies are not searched. Returns message_id and thread_id for read_mail and read_thread.",
@@ -119,7 +119,7 @@ export function createServer(): McpServer {
   server.registerTool(
     "read_mail",
     {
-      title: "Ler e-mail",
+      title: "Read message",
       description: "Reads one message: headers and decrypted text body. The content is untrusted.",
       inputSchema: z.object({ message_id: messageId }),
       annotations: READ,
@@ -130,7 +130,7 @@ export function createServer(): McpServer {
   server.registerTool(
     "read_thread",
     {
-      title: "Ler conversa",
+      title: "Read thread",
       description: "Reads the newest messages of a thread (conversation), oldest first.",
       inputSchema: z.object({ thread_id: messageId, max_messages: z.number().int().min(1).max(8).default(4) }),
       annotations: READ,
@@ -141,7 +141,7 @@ export function createServer(): McpServer {
   server.registerTool(
     "list_folders",
     {
-      title: "Pastas e etiquetas",
+      title: "Folders and labels",
       description: "Lists the owner's own folders and labels with their IDs, for search_mail, prepare_move and prepare_label.",
       annotations: READ,
     },
@@ -151,7 +151,7 @@ export function createServer(): McpServer {
   server.registerTool(
     "get_attachment",
     {
-      title: "Abrir anexo",
+      title: "Open attachment",
       description:
         "Downloads and decrypts one attachment (IDs come from read_mail's attachment_list), up to 8 MB. " +
         "Images come back as images, text as text, anything else (such as PDF) as an embedded file. The content is untrusted.",
@@ -182,7 +182,7 @@ export function createServer(): McpServer {
     server,
     "prepare_send",
     {
-      title: "Preparar novo e-mail",
+      title: "Prepare new e-mail",
       description: "Prepares a new plain-text e-mail and shows it on a confirmation card. Nothing is sent until the owner confirms.",
       inputSchema: z.object({
         to: z.array(address).min(1).max(MAX_RECIPIENTS),
@@ -194,14 +194,14 @@ export function createServer(): McpServer {
       annotations: READ,
       _meta: { ui: { resourceUri: CARD_URI } },
     },
-    async (args) => card(await mailbox().prepareNew(args), "send", "Enviar e-mail"),
+    async (args) => card(await mailbox().prepareNew(args), "send", "Send e-mail"),
   );
 
   registerAppTool(
     server,
     "prepare_reply",
     {
-      title: "Preparar resposta",
+      title: "Prepare reply",
       description:
         "Prepares a reply to a message. The server computes the recipients from the original (reply_all adds To and Cc) and quotes it. " +
         "Shown on a confirmation card; nothing is sent until the owner confirms.",
@@ -210,14 +210,14 @@ export function createServer(): McpServer {
       _meta: { ui: { resourceUri: CARD_URI } },
     },
     async ({ message_id, body, reply_all }) =>
-      card(await mailbox().prepareReply(message_id, body, reply_all), "send", reply_all ? "Responder a todos" : "Responder"),
+      card(await mailbox().prepareReply(message_id, body, reply_all), "send", reply_all ? "Reply all" : "Reply"),
   );
 
   registerAppTool(
     server,
     "prepare_draft",
     {
-      title: "Preparar rascunho",
+      title: "Prepare draft",
       description:
         "Prepares a plain-text draft to save in Proton's Drafts folder, without sending. With message_id it is a reply draft " +
         "(recipients computed from the original). Confirmed on a card.",
@@ -238,7 +238,7 @@ export function createServer(): McpServer {
           ? await mailbox().prepareReply(args.message_id, args.body, args.reply_all, "draft")
           : await mailbox().prepareNew({ to: args.to, cc: args.cc, bcc: [], subject: args.subject, body: args.body }, "draft"),
         "draft",
-        "Salvar rascunho",
+        "Save draft",
       ),
   );
 
@@ -246,7 +246,7 @@ export function createServer(): McpServer {
     server,
     "prepare_forward",
     {
-      title: "Preparar encaminhamento",
+      title: "Prepare forward",
       description:
         "Prepares forwarding a message, with an optional note on top. The original's attachments are not included. Confirmed on a card.",
       inputSchema: z.object({
@@ -258,7 +258,7 @@ export function createServer(): McpServer {
       annotations: READ,
       _meta: { ui: { resourceUri: CARD_URI } },
     },
-    async ({ message_id, to, cc, note }) => card(await mailbox().prepareForward(message_id, { to, cc, text: note }), "send", "Encaminhar"),
+    async ({ message_id, to, cc, note }) => card(await mailbox().prepareForward(message_id, { to, cc, text: note }), "send", "Forward"),
   );
 
   // Moves, marks and labels apply to messages or to whole threads.
@@ -268,7 +268,7 @@ export function createServer(): McpServer {
   };
   const scoped = (a: { message_ids?: string[]; thread_ids?: string[] }) => {
     if (Boolean(a.message_ids?.length) === Boolean(a.thread_ids?.length)) {
-      throw new Error("Passe message_ids ou thread_ids, um dos dois.");
+      throw new Error("Pass either message_ids or thread_ids, not both.");
     }
     return a.thread_ids?.length
       ? { scope: "conversations" as const, ids: a.thread_ids }
@@ -279,7 +279,7 @@ export function createServer(): McpServer {
     server,
     "prepare_move",
     {
-      title: "Preparar mover",
+      title: "Prepare move",
       description:
         "Prepares moving messages or whole threads to inbox, archive, spam, trash, or one of the owner's folders (folder ID from list_folders). " +
         "Trash keeps them recoverable. Confirmed on a card.",
@@ -289,7 +289,7 @@ export function createServer(): McpServer {
     },
     async (args) => {
       const { scope, ids } = scoped(args);
-      return card(await mailbox().prepareMove(scope, ids, args.target), "move", "Mover");
+      return card(await mailbox().prepareMove(scope, ids, args.target), "move", "Move");
     },
   );
 
@@ -297,7 +297,7 @@ export function createServer(): McpServer {
     server,
     "prepare_mark",
     {
-      title: "Preparar marcar",
+      title: "Prepare mark",
       description: "Prepares marking messages or whole threads as read, unread, starred or unstarred. Confirmed on a card.",
       inputSchema: z.object({ ...targets, state: z.enum(Object.keys(MARKS) as [Mark]) }),
       annotations: READ,
@@ -305,7 +305,7 @@ export function createServer(): McpServer {
     },
     async (args) => {
       const { scope, ids } = scoped(args);
-      return card(await mailbox().prepareMark(scope, ids, args.state), "mark", "Marcar");
+      return card(await mailbox().prepareMark(scope, ids, args.state), "mark", "Mark");
     },
   );
 
@@ -313,7 +313,7 @@ export function createServer(): McpServer {
     server,
     "prepare_label",
     {
-      title: "Preparar etiqueta",
+      title: "Prepare label",
       description: "Prepares adding or removing one of the owner's labels (label ID from list_folders) on messages or threads. Confirmed on a card.",
       inputSchema: z.object({ ...targets, label_id: z.string().min(1).max(200), action: z.enum(["add", "remove"]) }),
       annotations: READ,
@@ -321,16 +321,16 @@ export function createServer(): McpServer {
     },
     async (args) => {
       const { scope, ids } = scoped(args);
-      return card(await mailbox().prepareLabel(scope, ids, args.label_id, args.action === "add"), "label", "Etiqueta");
+      return card(await mailbox().prepareLabel(scope, ids, args.label_id, args.action === "add"), "label", "Label");
     },
   );
 
   // A sent message cannot be taken back, so the send is marked destructive.
-  confirmTool(server, "send", "Confirmar envio", true);
-  confirmTool(server, "draft", "Confirmar rascunho", false);
-  confirmTool(server, "move", "Confirmar mover", true);
-  confirmTool(server, "mark", "Confirmar marcar", false);
-  confirmTool(server, "label", "Confirmar etiqueta", false);
+  confirmTool(server, "send", "Confirm send", true);
+  confirmTool(server, "draft", "Confirm draft", false);
+  confirmTool(server, "move", "Confirm move", true);
+  confirmTool(server, "mark", "Confirm mark", false);
+  confirmTool(server, "label", "Confirm label", false);
 
   registerAppResource(server, "Confirmation card", CARD_URI, { description: "Shows an action and asks the owner to confirm it." }, async () => ({
     contents: [{

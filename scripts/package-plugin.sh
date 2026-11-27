@@ -5,5 +5,5 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$root/dist"
 rm -f "$root/dist/proton-mail-plugin.zip"
-(cd "$root/plugin" && zip -qr "$root/dist/proton-mail-plugin.zip" . -x '.DS_Store')
+(cd "$root/plugin" && zip -qr "$root/dist/proton-mail-plugin.zip" . -x '.DS_Store' 'assets/source/*')
 echo "$root/dist/proton-mail-plugin.zip"

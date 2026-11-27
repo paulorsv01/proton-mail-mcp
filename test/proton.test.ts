@@ -111,17 +111,17 @@ describe("Proton session through the Mailbox", () => {
     const prepared = await owner().prepareReply(MSG_ID, "Recebido, obrigado.", true);
     if (!prepared.ok) throw new Error(prepared.error);
     const fields = Object.fromEntries(prepared.value.fields.map((f) => [f.label, f.value]));
-    expect(fields.Para).toBe("faturas@example.com");
+    expect(fields.To).toBe("faturas@example.com");
     expect(fields.Cc).toBe("friend@proton.me");
-    expect(fields.Assunto).toBe("Re: Fatura de novembro");
+    expect(fields.Subject).toBe("Re: Fatura de novembro");
     expect(account.sent.draft).toBeUndefined();
 
     const wrong = await owner().confirm(prepared.value.actionId, "send", "x".repeat(43));
     expect(wrong.ok).toBe(false);
     const sent = await owner().confirm(prepared.value.actionId, "send", prepared.value.nonce);
-    expect(sent).toEqual({ ok: true, value: "Enviado para 2 destinatário(s)." });
+    expect(sent).toEqual({ ok: true, value: "Sent to 2 recipient(s)." });
     const again = await owner().confirm(prepared.value.actionId, "send", prepared.value.nonce);
-    expect(again).toEqual({ ok: false, error: "Esta ação já foi confirmada." });
+    expect(again).toEqual({ ok: false, error: "This action was already confirmed." });
 
     const [pkg] = account.sent.packages as {
       Type: number; Body: string; BodyKey: { Key: string; Algorithm: string };
@@ -158,8 +158,8 @@ describe("Proton session through the Mailbox", () => {
     const move = await owner().prepareMove("messages", [MSG_ID], "trash");
     if (!move.ok) throw new Error(move.error);
     expect(account.requests.some((r) => r.path === "/mail/v4/messages/label")).toBe(false);
-    expect(await owner().confirm(move.value.actionId, "mark", move.value.nonce)).toEqual({ ok: false, error: "Esta confirmação não serve para esta ação." });
-    expect(await owner().confirm(move.value.actionId, "move", move.value.nonce)).toEqual({ ok: true, value: "1 mensagem(ns) movida(s) para trash." });
+    expect(await owner().confirm(move.value.actionId, "mark", move.value.nonce)).toEqual({ ok: false, error: "This confirmation does not belong to this action." });
+    expect(await owner().confirm(move.value.actionId, "move", move.value.nonce)).toEqual({ ok: true, value: "1 message(s) moved to trash." });
     const label = account.requests.find((r) => r.path === "/mail/v4/messages/label");
     expect(label?.body).toEqual({ LabelID: "3", IDs: [MSG_ID] });
   });
@@ -196,14 +196,14 @@ describe("through the MCP tools the clients call", () => {
     expect(account.sent.packages).toBeUndefined();
 
     const sent = await call("confirm_send", { actionId, nonce });
-    expect(sent.content[0]!.text).toBe("Enviado para 1 destinatário(s).");
+    expect(sent.content[0]!.text).toBe("Sent to 1 recipient(s).");
     expect(account.sent.packages).toHaveLength(1);
 
     const draft = await call("prepare_draft", { to: ["friend@proton.me"], subject: "Ideia", body: "Rascunho." });
     const saved = await call("confirm_draft", {
       actionId: draft.structuredContent?.actionId, nonce: draft._meta?.["proton-mail/nonce"],
     });
-    expect(saved.content[0]!.text).toBe("Rascunho salvo na pasta Rascunhos da Proton.");
+    expect(saved.content[0]!.text).toBe("Draft saved in Proton's Drafts folder.");
   });
 
   it("refuses enrollment when the owner's address key does not open, and says why", async () => {
@@ -298,7 +298,7 @@ describe("sending when the token expires halfway", () => {
     account.expireOnRoute = "POST /mail/v4/messages/draft-1";
     const sent = await owner().confirm(p.value.actionId, "send", p.value.nonce);
     expect(sent.ok).toBe(false);
-    expect(sent.ok === false && sent.error).toContain("Confira Enviados e Rascunhos");
+    expect(sent.ok === false && sent.error).toContain("Check Sent and Drafts");
     expect(account.sent.drafts).toBe(1);
     expect(account.sent.packages).toBeUndefined();
   });
@@ -309,7 +309,7 @@ describe("sending when the token expires halfway", () => {
     const p = await owner().prepareNew({ to: ["friend@proton.me"], cc: [], bcc: [], subject: "Oi", body: "Teste" });
     if (!p.ok) throw new Error(p.error);
     account.expireOnRoute = "GET /mail/v4/settings";
-    expect(await owner().confirm(p.value.actionId, "send", p.value.nonce)).toEqual({ ok: true, value: "Enviado para 1 destinatário(s)." });
+    expect(await owner().confirm(p.value.actionId, "send", p.value.nonce)).toEqual({ ok: true, value: "Sent to 1 recipient(s)." });
     expect(account.sent.drafts).toBe(1);
   });
 });
@@ -348,11 +348,11 @@ describe("folders, labels, stars, threads, forwarding and attachments", () => {
     ]);
 
     const moved = await confirm(await call("prepare_move", { thread_ids: [THREAD_ID], target: "folder-faturas" }));
-    expect(moved.content[0]!.text).toBe("1 conversa(s) movida(s) para Faturas.");
+    expect(moved.content[0]!.text).toBe("1 thread(s) moved to Faturas.");
     expect(account.requests.find((r) => r.path === "/mail/v4/conversations/label")?.body).toEqual({ LabelID: "folder-faturas", IDs: [THREAD_ID] });
 
     const labelled = await confirm(await call("prepare_label", { message_ids: [MSG_ID], label_id: "label-urgente", action: "add" }));
-    expect(labelled.content[0]!.text).toBe("1 mensagem(ns) com a etiqueta Urgente.");
+    expect(labelled.content[0]!.text).toBe("1 message(s) labelled Urgente.");
 
     const unknown = await call("prepare_move", { message_ids: [MSG_ID], target: "label-urgente" });
     expect(unknown.isError).toBe(true);
@@ -378,11 +378,11 @@ describe("folders, labels, stars, threads, forwarding and attachments", () => {
     const { call, confirm } = await tools();
     const prepared = await call("prepare_forward", { message_id: MSG_ID, to: ["friend@proton.me"], note: "Olha isso." });
     const fields = Object.fromEntries((prepared.structuredContent!.fields as { label: string; value: string }[]).map((f) => [f.label, f.value]));
-    expect(fields.De).toBe(account.email);
-    expect(fields.Assunto).toBe("Fwd: Fatura de novembro");
-    expect(fields.Mensagem).toMatch(/^Olha isso\.\n\n------- Forwarded Message -------\nDe: Loja <loja@example.com>/);
-    expect(fields.Mensagem).toContain("Segue a fatura.");
-    expect((await confirm(prepared)).content[0]!.text).toBe("Enviado para 1 destinatário(s).");
+    expect(fields.From).toBe(account.email);
+    expect(fields.Subject).toBe("Fwd: Fatura de novembro");
+    expect(fields.Message).toMatch(/^Olha isso\.\n\n------- Forwarded Message -------\nFrom: Loja <loja@example.com>/);
+    expect(fields.Message).toContain("Segue a fatura.");
+    expect((await confirm(prepared)).content[0]!.text).toBe("Sent to 1 recipient(s).");
     const draft = account.sent.draft as { Message: { Sender: { Address: string } }; ParentID: string; Action: number };
     expect(draft).toMatchObject({ ParentID: MSG_ID, Action: 2, Message: { Sender: { Address: account.email } } });
   });

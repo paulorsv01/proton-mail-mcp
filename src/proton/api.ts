@@ -181,7 +181,7 @@ export function verifyUrl(hv: HumanVerification): string | undefined {
 // Proton IDs are base64url with "=" padding and go into paths as they are,
 // the way the CLI sends them. Anything else is refused rather than escaped.
 export function id(value: string): string {
-  if (!/^[A-Za-z0-9_=-]{1,200}$/.test(value)) throw new Error("Identificador da Proton inválido.");
+  if (!/^[A-Za-z0-9_=-]{1,200}$/.test(value)) throw new Error("Invalid Proton identifier.");
   return value;
 }
 

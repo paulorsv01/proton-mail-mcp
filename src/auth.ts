@@ -47,17 +47,17 @@ export async function isOwner(env: Env, presented: string): Promise<boolean> {
   return crypto.subtle.timingSafeEqual(digest, expectedBytes);
 }
 
-const tokenField = `<p><label>Token do dono<br><input type="password" name="token" autocomplete="current-password" required></label></p>`;
+const tokenField = `<p><label>Owner token<br><input type="password" name="token" autocomplete="current-password" required></label></p>`;
 
 function consentPage(details: ConsentDescription, handle: string): string {
   const name = escape(details.clientName);
-  return `<title>Autorizar ${name}</title>
-<h1>Permitir que ${name} acesse seu e-mail?</h1>
-<p>O acesso vai para <strong>${escape(details.redirectHost)}</strong>.</p>
+  return `<title>Authorize ${name}</title>
+<h1>Allow ${name} to access your e-mail?</h1>
+<p>Access goes to <strong>${escape(details.redirectHost)}</strong>.</p>
 <form method="post">
   <input type="hidden" name="handle" value="${escape(handle)}">
   ${tokenField}
-  <p><button name="decision" value="approve">Permitir</button> <button name="decision" value="deny" formnovalidate>Negar</button></p>
+  <p><button name="decision" value="approve">Allow</button> <button name="decision" value="deny" formnovalidate>Deny</button></p>
 </form>`;
 }
 
@@ -68,7 +68,7 @@ async function authorize(request: Request, env: AuthEnv): Promise<Response> {
     const authRequest = await oauth.parseAuthRequest(request);
     const details = await oauth.describeConsent(authRequest);
     if (!ALLOWED_REDIRECT_HOSTS.has(details.redirectHost)) {
-      return page(400, `<p>Este servidor só aceita conexões do claude.ai e do ChatGPT, não de ${escape(details.redirectHost)}.</p>`);
+      return page(400, `<p>This server only accepts connections from claude.ai and ChatGPT, not from ${escape(details.redirectHost)}.</p>`);
     }
     const consent = await oauth.beginConsent(authRequest);
     return page(200, consentPage(details, consent.handle), consent.headers);
@@ -81,7 +81,7 @@ async function authorize(request: Request, env: AuthEnv): Promise<Response> {
     const denied = await oauth.denyConsent(request, handle);
     return new Response(null, { status: 302, headers: denied.headers });
   }
-  if (!(await isOwner(env, String(form.get("token") ?? "")))) return page(403, "<p>Token do dono inválido.</p>");
+  if (!(await isOwner(env, String(form.get("token") ?? "")))) return page(403, "<p>Invalid owner token.</p>");
   const approved = await oauth.approveConsent(request, handle, { scope: [] });
   const props: AuthProps = { owner: env.OWNER_EMAIL };
   const { redirectTo } = await oauth.completeAuthorization({
@@ -102,11 +102,11 @@ async function authorize(request: Request, env: AuthEnv): Promise<Response> {
 const enrollOpen = (env: Env) => env.ENROLL_OPEN === "1";
 
 function qrPage(enrollId: string, code: string): string {
-  return `<title>Entrar na Proton</title>
-<h1>Escaneie com o app da Proton</h1>
-<p>No app da Proton Mail no celular: <strong>Configurações → Entrar em outro dispositivo</strong>, e escaneie:</p>
+  return `<title>Sign in to Proton</title>
+<h1>Scan with the Proton app</h1>
+<p>In the Proton Mail app on your phone: <strong>Settings → Sign in on another device</strong>, then scan:</p>
 ${renderSVG(code, { border: 2 })}
-<p id="status">Aguardando a aprovação…</p>
+<p id="status">Waiting for approval…</p>
 <script>
   const body = JSON.stringify({ enrollId: ${JSON.stringify(enrollId)} });
   const status = document.getElementById("status");
@@ -116,12 +116,12 @@ ${renderSVG(code, { border: 2 })}
       const r = await fetch(${JSON.stringify(ADMIN_POLL_PATH)}, { method: "POST", headers: { "Content-Type": "application/json" }, body });
       step = await r.json();
     } catch { step = { state: "waiting" }; }
-    if (step.state === "done") { status.textContent = "Pronto: " + step.email + " está ligado ao servidor. Desligue ENROLL_OPEN."; return; }
+    if (step.state === "done") { status.textContent = "Done: " + step.email + " is connected to this server. Turn ENROLL_OPEN off."; return; }
     if (step.state === "failed") { status.textContent = step.reason; return; }
     if (step.state === "verify") {
       status.textContent = "";
-      const a = Object.assign(document.createElement("a"), { href: step.url, target: "_blank", rel: "noopener", textContent: "Resolva o captcha da Proton aqui" });
-      status.append("A Proton pediu verificação. ", a, ". Depois disso esta página continua sozinha.");
+      const a = Object.assign(document.createElement("a"), { href: step.url, target: "_blank", rel: "noopener", textContent: "Solve Proton's CAPTCHA here" });
+      status.append("Proton asked for verification. ", a, ". This page continues on its own afterwards.");
     }
     setTimeout(poll, 3000);
   }
@@ -133,13 +133,13 @@ async function admin(request: Request, env: Env): Promise<Response> {
   if (request.method === "GET") {
     const { enrolled, email } = await mailbox().status();
     return page(200, `<title>Proton</title>
-<h1>Entrar na Proton</h1>
-<p>${enrolled ? `Sessão ativa para ${escape(email ?? "")}. Entrar de novo substitui a sessão atual.` : "Nenhuma sessão da Proton."}</p>
-<form method="post">${tokenField}<p><button>Mostrar QR</button></p></form>`);
+<h1>Sign in to Proton</h1>
+<p>${enrolled ? `Active session for ${escape(email ?? "")}. Signing in again replaces it.` : "No Proton session."}</p>
+<form method="post">${tokenField}<p><button>Show QR code</button></p></form>`);
   }
   if (request.method !== "POST") return new Response(null, { status: 405 });
   const form = await request.formData();
-  if (!(await isOwner(env, String(form.get("token") ?? "")))) return page(403, "<p>Token do dono inválido.</p>");
+  if (!(await isOwner(env, String(form.get("token") ?? "")))) return page(403, "<p>Invalid owner token.</p>");
   const started = await mailbox().startEnrollment();
   if (!started.ok) return page(502, `<p>${escape(started.error)}</p>`);
   return page(200, qrPage(started.value.enrollId, started.value.code));
@@ -150,7 +150,7 @@ async function admin(request: Request, env: Env): Promise<Response> {
 async function adminPoll(request: Request): Promise<Response> {
   if (request.method !== "POST") return new Response(null, { status: 405 });
   const { enrollId } = (await request.json()) as { enrollId?: unknown };
-  if (typeof enrollId !== "string") return json({ state: "failed", reason: "Pedido inválido." });
+  if (typeof enrollId !== "string") return json({ state: "failed", reason: "Invalid request." });
   return json(await mailbox().pollEnrollment(enrollId));
 }
 
@@ -176,7 +176,7 @@ export const defaultHandler = {
     } catch (error) {
       if (error instanceof AuthorizationError && error.redirectTo) return Response.redirect(error.redirectTo, 302);
       if (error instanceof AuthorizationError || error instanceof CimdFetchError) {
-        const message = error instanceof AuthorizationError ? error.description : "Não foi possível verificar este app.";
+        const message = error instanceof AuthorizationError ? error.description : "This app could not be verified.";
         return page(400, `<p>${escape(message)}</p>`);
       }
       throw error;
