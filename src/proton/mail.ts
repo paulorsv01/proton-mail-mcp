@@ -125,6 +125,53 @@ export async function search(tokens: Tokens, input: SearchInput) {
   return { total: r.Total, page: input.page, has_more: hasMore, next_page: hasMore ? input.page + 1 : null, messages: r.Messages.map(summary) };
 }
 
+// The current metadata of up to 100 messages by ID, the way go-proton-api's
+// GetMessageMetadataPage asks for it (a POST read as GET, with an ID filter).
+// Messages that no longer exist are simply absent.
+async function metadata(tokens: Tokens, ids: string[]): Promise<ApiMessage[]> {
+  if (ids.length === 0) return [];
+  const r = await call<{ Messages: ApiMessage[] }>(tokens, "POST", "/mail/v4/messages", {
+    headers: { "X-HTTP-Method-Override": "GET" },
+    body: { ID: ids.map(protonId), Page: 0, PageSize: ids.length, Sort: "ID" },
+  });
+  return r.Messages;
+}
+
+export async function metadataByIds(tokens: Tokens, ids: string[]) {
+  return (await metadata(tokens, ids)).map((m) => {
+    const { to: _to, cc: _cc, attachment_list: _list, ...brief } = summary(m);
+    return { ...brief, in_inbox: m.LabelIDs?.includes(FOLDERS.inbox) ?? false };
+  });
+}
+
+// One line per message or thread for the confirmation card, in the order
+// given. Messages come in one request; threads one request each, in parallel.
+export type CardItem = { id: string; from: string; domain: string; subject: string; date: string };
+
+const domainOf = (address: string) => address.split("@").pop()?.toLowerCase() ?? "";
+const sender = (c?: Correspondent) => ({ from: c ? clean(c.Name || c.Address) : "", domain: c ? domainOf(c.Address) : "" });
+
+export async function cardItems(tokens: Tokens, scope: Scope, ids: string[]): Promise<CardItem[]> {
+  if (scope === "messages") {
+    const found = new Map((await metadata(tokens, ids)).map((m) => [m.ID, m]));
+    return ids.map((id) => {
+      const m = found.get(id);
+      if (!m) return { id, from: "", domain: "", subject: "Message not found", date: "" };
+      return { id, ...sender(m.Sender), subject: clean(m.Subject), date: new Date(m.Time * 1000).toISOString() };
+    });
+  }
+  type Thread = { Subject: string; NumMessages: number; Senders?: Correspondent[]; ContextTime?: number };
+  return Promise.all(ids.map(async (id) => {
+    const { Conversation: c } = await call<{ Conversation: Thread }>(tokens, "GET", `/mail/v4/conversations/${protonId(id)}`);
+    return {
+      id,
+      ...sender(c.Senders?.[0]),
+      subject: `${clean(c.Subject)} (${c.NumMessages} messages)`,
+      date: c.ContextTime ? new Date(c.ContextTime * 1000).toISOString() : "",
+    };
+  }));
+}
+
 async function getMessage(tokens: Tokens, id: string): Promise<ApiMessage> {
   return (await call<{ Message: ApiMessage }>(tokens, "GET", `/mail/v4/messages/${protonId(id)}`)).Message;
 }

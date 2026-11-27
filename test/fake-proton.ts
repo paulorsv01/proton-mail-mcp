@@ -38,6 +38,11 @@ export type FakeAccount = {
   expireAccessOnce: boolean;
   breakAddressToken: boolean;
   expireOnRoute?: string;
+  // The event stream: deliver() adds a message and the event announcing it.
+  eventsFailing: boolean;
+  revoked: boolean;
+  deliver: (id: string, meta: { subject: string; from: string; labels: string[] }) => void;
+  setUnread: (id: string, unread: boolean) => void;
   handler: (input: Request) => Promise<Response>;
 };
 
@@ -91,7 +96,7 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
     [MSG_ID]: {
       ID: MSG_ID, ConversationID: THREAD_ID, AddressID: "addr-1", Subject: "Fatura de novembro",
       Sender: { Name: "Loja", Address: "loja@example.com" }, ToList: [{ Name: "", Address: email }], CCList: [{ Address: "friend@proton.me" }],
-      ReplyTos: [{ Address: "faturas@example.com" }], Time: 1_795_000_000, Unread: 1, NumAttachments: 1, MIMEType: "text/html",
+      ReplyTos: [{ Address: "faturas@example.com" }], Time: 1_795_000_000, Unread: 1, NumAttachments: 1, MIMEType: "text/html", LabelIDs: ["0", "5"],
       Attachments: [{ ID: ATT_ID, Name: "fatura.pdf", MIMEType: "application/pdf", Size: 24, KeyPackets: toBase64(attKeyPackets) }],
       Body: await incoming("<p>Olá</p><script>alert(1)</script><p>Segue a fatura.</p>"),
     },
@@ -99,6 +104,9 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
 
   let localKey = "";
   let tokens = { uid: "uid-owner", access: "access-1", refresh: "refresh-1" };
+  let eventSeq = 0;
+  const pending: { ID: string; Action: number; Message: Record<string, unknown> }[] = [];
+  const eventId = (n: number) => `ev-${n}`;
 
   const account: FakeAccount = {
     email,
@@ -110,6 +118,20 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
     forkApproved: false,
     expireAccessOnce: false,
     breakAddressToken: false,
+    eventsFailing: false,
+    revoked: false,
+    deliver: (id, meta) => {
+      const message = {
+        ID: id, ConversationID: `${id}-t`, AddressID: "addr-1", Subject: meta.subject,
+        Sender: { Name: "", Address: meta.from }, ToList: [{ Address: email }], CCList: [],
+        Time: 1_795_000_100, Unread: 1, NumAttachments: 0, LabelIDs: meta.labels,
+      };
+      messages[id] = message;
+      pending.push({ ID: id, Action: 1, Message: message });
+    },
+    setUnread: (id, unread) => {
+      messages[id]!.Unread = unread ? 1 : 0;
+    },
     handler: async (request) => {
       const url = new URL(request.url);
       const path = url.pathname.replace(/^\/api/, "");
@@ -126,11 +148,11 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
       }
       if (route === "POST /auth/v4/refresh") {
         const b = body as { RefreshToken: string };
-        if (b.RefreshToken !== tokens.refresh) return reply(422, { Code: 10013, Error: "invalid refresh" });
+        if (account.revoked || b.RefreshToken !== tokens.refresh) return reply(422, { Code: 10013, Error: "invalid refresh" });
         tokens = { uid: tokens.uid, access: `access-${Date.now()}`, refresh: `refresh-${Date.now()}` };
         return reply(200, { AccessToken: tokens.access, RefreshToken: tokens.refresh });
       }
-      if (bearer !== `Bearer ${tokens.access}` || (account.expireAccessOnce && route === "GET /mail/v4/messages") || account.expireOnRoute === route) {
+      if (account.revoked || bearer !== `Bearer ${tokens.access}` || (account.expireAccessOnce && route === "GET /mail/v4/messages") || account.expireOnRoute === route) {
         account.expireAccessOnce = false;
         if (account.expireOnRoute === route) account.expireOnRoute = undefined;
         if (bearer === `Bearer ${tokens.access}`) tokens = { ...tokens, access: "expired" };
@@ -147,6 +169,29 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
         return reply(200, {});
       }
       if (route === "GET /auth/v4/sessions/local/key") return reply(200, { ClientKey: localKey });
+      if (route === "GET /core/v4/events/latest") {
+        // The latest position is past every change made so far.
+        if (pending.length) {
+          eventSeq += 1;
+          pending.splice(0);
+        }
+        return reply(200, { EventID: eventId(eventSeq) });
+      }
+      const events = /^GET \/core\/v4\/events\/ev-(\d+)$/.exec(route);
+      if (events) {
+        if (account.eventsFailing) return reply(503, { Code: 503, Error: "unavailable" });
+        if (Number(events[1]) !== eventSeq || pending.length === 0) return reply(200, { EventID: `ev-${events[1]}`, More: 0, Refresh: 0 });
+        eventSeq += 1;
+        return reply(200, { EventID: eventId(eventSeq), More: 0, Refresh: 0, Messages: pending.splice(0) });
+      }
+      if (route === "POST /mail/v4/messages" && request.headers.get("X-HTTP-Method-Override") === "GET") {
+        const ids = (body as { ID: string[] }).ID;
+        const found = ids.filter((id) => messages[id]).map((id) => {
+          const { Body: _, ...meta } = messages[id]!;
+          return meta;
+        });
+        return reply(200, { Messages: found });
+      }
       if (route === "GET /mail/v4/messages") {
         const list = Object.values(messages).map(({ Body: _, ...meta }) => meta);
         return reply(200, { Total: list.length, Messages: list });

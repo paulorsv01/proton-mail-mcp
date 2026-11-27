@@ -30,7 +30,9 @@ describe("tool annotations", () => {
     const { tools } = await (await connect()).listTools();
     const writes = tools.filter((tool) => tool.annotations?.readOnlyHint === false).map((tool) => tool.name).sort();
     expect(writes).toEqual(["confirm_draft", "confirm_label", "confirm_mark", "confirm_move", "confirm_send"]);
-    for (const tool of tools.filter((t) => t.name.startsWith("confirm_"))) {
+    const cardOnly = (name: string) => name.startsWith("confirm_") || name === "cancel_action" || name === "action_status";
+    expect(tools.filter((t) => cardOnly(t.name)).length).toBe(7);
+    for (const tool of tools.filter((t) => cardOnly(t.name))) {
       expect(tool._meta?.ui, tool.name).toMatchObject({ visibility: ["app"] });
     }
     for (const tool of tools.filter((t) => t.name.startsWith("prepare_"))) {
@@ -53,7 +55,7 @@ describe("confirmation card", () => {
     const resource = await client.readResource({ uri: CARD_URI });
     const content = resource.contents[0] as { mimeType: string; _meta?: { ui?: { csp?: unknown } } };
     expect(content.mimeType).toBe("text/html;profile=mcp-app");
-    expect(content._meta?.ui?.csp).toEqual({ resourceDomains: [base], connectDomains: [] });
+    expect(content._meta?.ui?.csp).toEqual({ resourceDomains: [base, "https://assets.claude.ai"], connectDomains: [] });
   });
 });
 

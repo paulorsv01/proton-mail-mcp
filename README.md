@@ -7,7 +7,9 @@ A personal remote MCP server for Proton Mail. It runs on Cloudflare Workers Free
 - **Connect:** claude.ai or ChatGPT opens `/authorize`, and you paste the **owner token**. The Worker keeps only its SHA-256 (secret `OWNER_TOKEN_SHA256`). Only redirects to `claude.ai` and `chatgpt.com` receive a token.
 - **Sign in to Proton:** `/admin` exists only while the secret `ENROLL_OPEN=1` is set; otherwise it answers 404. It asks for the token and shows a QR code for the Proton app (**Settings → Sign in on another device**). The Worker accepts only the `OWNER_EMAIL` account. Delete `ENROLL_OPEN` after signing in.
 - **Session:** the `Mailbox` Durable Object holds the Proton session and the key password, encrypted with the key Proton keeps for that session (local key, as in proton-cli). Revoking the session in Proton makes what is stored useless.
+- **Watcher:** while a session exists, an alarm in `Mailbox` reads Proton's event stream every minute (`/core/v4/events`) and notes the IDs of messages that arrive in the Inbox, kept 7 days. It stores no senders or subjects: `whats_new` asks Proton for them when called. It stops by itself when the session ends; a failed check retries in 5 minutes.
 - **Reads, no approval:**
+  - `whats_new`: what arrived since a cursor, or what is still unread from the last 7 days, with the watcher's state
   - `search_mail` (system folders, or your own through `folder_id`)
   - `read_mail` (with the attachment list) and `read_thread`
   - `get_attachment`: image, text or file (PDF), up to 8 MB
@@ -15,7 +17,8 @@ A personal remote MCP server for Proton Mail. It runs on Cloudflare Workers Free
   - `whoami`: checks the session and keys live
 - **Changes, only with a click:**
   - `prepare_send`, `prepare_reply`, `prepare_forward`, `prepare_draft`, `prepare_move`, `prepare_mark` (read, unread, star) and `prepare_label` change nothing in Proton; they show a card in the chat. Moves, marks and labels apply to messages or whole threads. Everything is sent from `OWNER_EMAIL`.
-  - The card's **Confirm** button calls `confirm_*` with a single-use code. An action never runs twice.
+  - The card's **Confirm** button calls `confirm_*` with a single-use code. An action never runs twice. The owner can untick items of a move, mark or label (the server runs only on a subset of what it listed), or click **Cancel**. A corrected `prepare_*` call with `replaces` retires the old card. When the card loads again later, `action_status` shows what happened.
+  - The card uses the host's colors and fonts (Claude passes them), so it follows light and dark mode.
 - **Sending:** plain text, to Proton addresses (end-to-end encrypted) and simple external addresses.
   - Refused when the contact has its own settings, the recipient publishes a PGP key, or the account signs external messages.
   - "Delete" always means moving to Trash.

@@ -5,7 +5,7 @@ description: Summarize and triage the owner's Proton inbox. Use when the user as
 
 # Inbox triage
 
-1. Call `search_mail` with `folder: "inbox"`, `unread: true` and `page_size: 50`.
+1. Call `whats_new` without `since` (pass your last cursor as `since` if you kept one). If `watcher.state` is not `ok`, or the owner asks about mail older than a week, call `search_mail` with `folder: "inbox"`, `unread: true` and `page_size: 50` instead.
 
    Done when you have the unread list, or you report that the inbox has no unread mail.
 2. Group the messages into three buckets from sender and subject, reading a message with `read_mail` only when its subject leaves the bucket unclear:

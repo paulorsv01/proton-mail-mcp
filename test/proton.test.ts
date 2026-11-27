@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { reset, runInDurableObject } from "cloudflare:test";
+import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { decrypt, readKey, readMessage, readPrivateKey, decryptSessionKeys } from "openpgp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Mailbox } from "../src/mailbox";
@@ -159,7 +159,7 @@ describe("Proton session through the Mailbox", () => {
     if (!move.ok) throw new Error(move.error);
     expect(account.requests.some((r) => r.path === "/mail/v4/messages/label")).toBe(false);
     expect(await owner().confirm(move.value.actionId, "mark", move.value.nonce)).toEqual({ ok: false, error: "This confirmation does not belong to this action." });
-    expect(await owner().confirm(move.value.actionId, "move", move.value.nonce)).toEqual({ ok: true, value: "1 message(s) moved to trash." });
+    expect(await owner().confirm(move.value.actionId, "move", move.value.nonce)).toEqual({ ok: true, value: "1 message(s) moved to Trash." });
     const label = account.requests.find((r) => r.path === "/mail/v4/messages/label");
     expect(label?.body).toEqual({ LabelID: "3", IDs: [MSG_ID] });
   });
@@ -398,5 +398,167 @@ describe("folders, labels, stars, threads, forwarding and attachments", () => {
     const resource = file.content[1]!.resource!;
     expect(resource.mimeType).toBe("application/pdf");
     expect(new TextDecoder().decode(fromBase64(resource.blob))).toBe(ATTACHMENT_TEXT);
+  });
+});
+
+describe("the watcher and whats_new", () => {
+  const NEW_ID = `${"Nw4tH8eR2wQ6zP1m".repeat(5)}cV7bN0==`;
+  const DRAFT_ID = `${"Dr9fT3aK7lM5nB2x".repeat(5)}yU8iO1==`;
+
+  async function whatsNew(args: Record<string, unknown> = {}) {
+    const { Client } = await import("@modelcontextprotocol/client");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/server");
+    const { createServer } = await import("../src/mcp");
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createServer().connect(serverSide);
+    const client = new Client({ name: "test", version: "1.0.0" });
+    await client.connect(clientSide);
+    const result = (await client.callTool({ name: "whats_new", arguments: args })) as { content: { text: string }[]; isError?: boolean };
+    expect(result.isError, result.content[0]?.text).toBeFalsy();
+    return JSON.parse(result.content[0]!.text) as {
+      cursor: string; has_more: boolean;
+      messages: { message_id: string; from: string; subject: string; unread: boolean; in_inbox: boolean }[];
+      watcher: { state: string; last_check: string | null; warning?: string };
+    };
+  }
+
+  const alarmAt = () => runInDurableObject(owner(), (_: Mailbox, state) => state.storage.getAlarm());
+
+  it("starts watching at sign-in, and the first check does not report the mail already there", async () => {
+    expect(await alarmAt()).toBeNull();
+    const account = await fakeAccount();
+    await enroll(account);
+    account.deliver(DRAFT_ID, { subject: "Antes", from: "old@example.com", labels: ["0", "5"] });
+    expect(await alarmAt()).not.toBeNull();
+    expect(await runDurableObjectAlarm(owner())).toBe(true);
+    const first = await whatsNew();
+    expect(first.messages).toEqual([]);
+    expect(first.watcher.state).toBe("ok");
+    expect(account.requests.some((r) => r.path === "/core/v4/events/latest")).toBe(true);
+  });
+
+  it("reports an Inbox arrival once per cursor, never a draft, and drops it once read", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    await runDurableObjectAlarm(owner());
+    account.deliver(NEW_ID, { subject: "Reunião amanhã", from: "ana@example.com", labels: ["0", "5"] });
+    account.deliver(DRAFT_ID, { subject: "Rascunho", from: account.email, labels: ["1", "8", "5"] });
+    await runDurableObjectAlarm(owner());
+
+    const fresh = await whatsNew();
+    expect(fresh.messages.map((m) => [m.message_id, m.from, m.subject, m.unread, m.in_inbox])).toEqual([
+      [NEW_ID, "ana@example.com", "Reunião amanhã", true, true],
+    ]);
+    expect((await whatsNew({ since: fresh.cursor })).messages).toEqual([]);
+    expect((await whatsNew({ since: "0" })).messages.map((m) => m.message_id)).toEqual([NEW_ID]);
+
+    account.setUnread(NEW_ID, false);
+    expect((await whatsNew()).messages).toEqual([]);
+    expect((await whatsNew({ since: "0", include_read: true })).messages[0]).toMatchObject({ message_id: NEW_ID, unread: false });
+
+    const stored = await runInDurableObject(owner(), (_: Mailbox, state) =>
+      state.storage.sql.exec("SELECT * FROM arrivals").toArray());
+    expect(Object.keys(stored[0]!).sort()).toEqual(["message_id", "seen_at", "seq"]);
+  });
+
+  it("keeps watching after a failed check and says the list may be incomplete", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    await runDurableObjectAlarm(owner());
+    account.eventsFailing = true;
+    await runDurableObjectAlarm(owner());
+    expect(await alarmAt()).not.toBeNull();
+    const status = await whatsNew();
+    expect(status.watcher.state).toBe("failing");
+    expect(status.watcher.warning).toMatch(/may be missing/);
+  });
+
+  it("stops watching when Proton ends the session", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    await runDurableObjectAlarm(owner());
+    account.revoked = true;
+    await runDurableObjectAlarm(owner());
+    expect(await alarmAt()).toBeNull();
+  });
+});
+
+describe("the confirmation card's choices", () => {
+  const SECOND = `${"Sc2dF5gH8jK1lZ4x".repeat(5)}mN6bV3==`;
+
+  async function tools() {
+    const { Client } = await import("@modelcontextprotocol/client");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/server");
+    const { createServer } = await import("../src/mcp");
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createServer().connect(serverSide);
+    const client = new Client({ name: "test", version: "1.0.0" });
+    await client.connect(clientSide);
+    type Result = { content: { text: string }[]; structuredContent?: Record<string, unknown>; _meta?: Record<string, unknown>; isError?: boolean };
+    const call = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args }) as Promise<Result>;
+    const keys = (r: Result) => ({ actionId: r.structuredContent!.actionId as string, nonce: r._meta!["proton-mail/nonce"] as string });
+    const status = async (actionId: string) => JSON.parse((await call("action_status", { actionId })).content[0]!.text).status as string;
+    return { call, keys, status };
+  }
+
+  async function setUp() {
+    const account = await fakeAccount();
+    await enroll(account);
+    account.deliver(SECOND, { subject: "Promoção", from: "ofertas@loja.example", labels: ["0", "5"] });
+    return { account, ...(await tools()) };
+  }
+
+  it("titles the card with the whole action and lists every message from one request", async () => {
+    const { account, call } = await setUp();
+    const before = account.requests.length;
+    const prepared = await call("prepare_move", { message_ids: [MSG_ID, SECOND], target: "archive" });
+    expect(prepared.structuredContent?.title).toBe("Move 2 messages to Archive");
+    expect(prepared.structuredContent?.items).toEqual([
+      { id: MSG_ID, from: "Loja", domain: "example.com", subject: "Fatura de novembro", date: new Date(1_795_000_000_000).toISOString() },
+      { id: SECOND, from: "ofertas@loja.example", domain: "loja.example", subject: "Promoção", date: new Date(1_795_000_100_000).toISOString() },
+    ]);
+    const lookups = account.requests.slice(before).filter((r) => r.path.startsWith("/mail/v4/messages"));
+    expect(lookups.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /mail/v4/messages"]);
+  });
+
+  it("runs only on the items the owner kept ticked, and never on one the card did not list", async () => {
+    const { account, call, keys } = await setUp();
+    const prepared = await call("prepare_move", { message_ids: [MSG_ID, SECOND], target: "archive" });
+    const outsider = await call("confirm_move", { ...keys(prepared), ids: [SECOND, THREAD_ID] });
+    expect(outsider.isError).toBe(true);
+    expect(account.requests.some((r) => r.path === "/mail/v4/messages/label")).toBe(false);
+    const done = await call("confirm_move", { ...keys(prepared), ids: [SECOND] });
+    expect(done.content[0]!.text).toBe("1 message(s) moved to Archive.");
+    expect(account.requests.find((r) => r.path === "/mail/v4/messages/label")?.body).toEqual({ LabelID: "6", IDs: [SECOND] });
+  });
+
+  it("does nothing once cancelled, and says so when the card loads again", async () => {
+    const { account, call, keys, status } = await setUp();
+    const prepared = await call("prepare_mark", { message_ids: [MSG_ID], state: "read" });
+    expect(await status(keys(prepared).actionId)).toBe("pending");
+    expect((await call("cancel_action", keys(prepared))).content[0]!.text).toBe("Cancelled. Nothing was changed.");
+    const late = await call("confirm_mark", keys(prepared));
+    expect(late.content[0]!.text).toBe("This action was cancelled.");
+    expect(account.requests.some((r) => r.path === "/mail/v4/messages/read")).toBe(false);
+    expect(await status(keys(prepared).actionId)).toBe("cancelled");
+  });
+
+  it("retires a card that a corrected one replaces", async () => {
+    const { call, keys, status } = await setUp();
+    const first = await call("prepare_move", { message_ids: [MSG_ID], target: "trash" });
+    const second = await call("prepare_move", { message_ids: [MSG_ID], target: "archive", replaces: keys(first).actionId });
+    expect(second.structuredContent?.replaces).toBe(keys(first).actionId);
+    expect((await call("confirm_move", keys(first))).content[0]!.text).toBe("This card was replaced by a newer one.");
+    expect((await call("confirm_move", keys(second))).isError).toBeFalsy();
+    expect(await status(keys(first).actionId)).toBe("replaced");
+    expect(await status(keys(second).actionId)).toBe("done");
+  });
+
+  it("refuses to narrow a send", async () => {
+    const { account, call, keys } = await setUp();
+    const prepared = await call("prepare_send", { to: ["friend@proton.me"], subject: "Oi", body: "Tudo bem?" });
+    const narrowed = await call("confirm_send", { ...keys(prepared), ids: [MSG_ID] });
+    expect(narrowed.content[0]!.text).toBe("Only moves, marks and labels can be narrowed.");
+    expect(account.sent.packages).toBeUndefined();
   });
 });
