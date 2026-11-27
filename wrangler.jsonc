@@ -1,0 +1,22 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "proton-mail-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-19",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": false,
+  "routes": [{ "pattern": "mail.example.com", "custom_domain": true }],
+  "preview_urls": false,
+  "upload_source_maps": false,
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": true } },
+  "rules": [{ "type": "Text", "globs": ["**/*.vendor.js", "**/*.asc"], "fallthrough": false }],
+  "kv_namespaces": [{ "binding": "OAUTH_KV" }],
+  "durable_objects": { "bindings": [{ "name": "MAILBOX", "class_name": "Mailbox" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mailbox"] }],
+  "vars": {
+    // MCP_RESOURCE is the public URL of /mcp. OWNER_EMAIL is the Proton address
+    // the Worker serves. The owner setup code is the secret OWNER_SETUP_CODE.
+    "MCP_RESOURCE": "https://mail.example.com/mcp",
+    "OWNER_EMAIL": "owner@proton.me"
+  }
+}

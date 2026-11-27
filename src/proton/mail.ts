@@ -1,0 +1,442 @@
+import { Parser } from "htmlparser2";
+import {
+  createMessage,
+  decrypt,
+  encrypt,
+  encryptSessionKey,
+  generateSessionKey,
+  type PrivateKey,
+  readKey,
+  readMessage,
+  type PublicKey,
+} from "openpgp";
+import { call, id as protonId, ProtonError, type Tokens } from "./api";
+import type { AddressRing, Unlocked } from "./keys";
+import { toBase64 } from "./sealing";
+
+// Mail operations ported from proton-cli v5.6.0 internal/service/mail.
+
+export const FOLDERS = {
+  inbox: "0",
+  drafts: "8",
+  sent: "7",
+  starred: "10",
+  archive: "6",
+  spam: "4",
+  trash: "3",
+  all: "5",
+} as const;
+export type Folder = keyof typeof FOLDERS;
+
+export const MOVE_TARGETS = { inbox: "0", archive: "6", spam: "4", trash: "3" } as const;
+export type MoveTarget = keyof typeof MOVE_TARGETS;
+
+type Correspondent = { Name?: string | null; Address: string };
+
+type ApiMessage = {
+  ID: string;
+  ConversationID: string;
+  AddressID: string;
+  Subject: string;
+  Sender: Correspondent;
+  ToList: Correspondent[];
+  CCList: Correspondent[];
+  BCCList?: Correspondent[];
+  ReplyTos?: Correspondent[];
+  Time: number;
+  Unread: number;
+  NumAttachments: number;
+  LabelIDs?: string[];
+  Body?: string;
+  MIMEType?: string;
+};
+
+const MAX_TEXT = 20_000;
+
+const clean = (value: string) => value.replace(/\r\n/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+
+const person = (c: Correspondent) => (c.Name && c.Name !== c.Address ? `${c.Name} <${c.Address}>` : c.Address);
+
+function summary(m: ApiMessage) {
+  return {
+    message_id: m.ID,
+    thread_id: m.ConversationID,
+    subject: clean(m.Subject),
+    from: person(m.Sender),
+    to: m.ToList.map(person),
+    cc: m.CCList.map(person),
+    date: new Date(m.Time * 1000).toISOString(),
+    unread: m.Unread === 1,
+    attachments: m.NumAttachments,
+  };
+}
+
+export type SearchInput = {
+  folder: Folder;
+  keyword?: string;
+  from?: string;
+  to?: string;
+  subject?: string;
+  after?: string;
+  before?: string;
+  unread?: boolean;
+  page: number;
+  pageSize: number;
+};
+
+const day = (value: string) => Math.floor(Date.parse(`${value}T00:00:00Z`) / 1000);
+
+// listQuery in messages.go: the folder, optional filters, inclusive UTC days.
+export async function search(tokens: Tokens, input: SearchInput) {
+  const q = new URLSearchParams({
+    LabelID: FOLDERS[input.folder],
+    Sort: "Time",
+    Desc: "1",
+    Page: String(input.page),
+    PageSize: String(input.pageSize),
+  });
+  if (input.keyword) q.set("Keyword", input.keyword);
+  if (input.from) q.set("From", input.from);
+  if (input.to) q.set("To", input.to);
+  if (input.subject) q.set("Subject", input.subject);
+  if (input.after) q.set("Begin", String(day(input.after)));
+  if (input.before) q.set("End", String(day(input.before) + 86_399));
+  if (input.unread !== undefined) q.set("Unread", input.unread ? "1" : "0");
+  const r = await call<{ Total: number; Messages: ApiMessage[] }>(tokens, "GET", "/mail/v4/messages", { query: q });
+  return { total: r.Total, page: input.page, messages: r.Messages.map(summary) };
+}
+
+async function getMessage(tokens: Tokens, id: string): Promise<ApiMessage> {
+  return (await call<{ Message: ApiMessage }>(tokens, "GET", `/mail/v4/messages/${protonId(id)}`)).Message;
+}
+
+function ringFor(keys: Unlocked, addressId: string): AddressRing {
+  const ring = keys.addresses.get(addressId);
+  if (!ring || ring.read.length === 0) throw new Error("Nenhuma chave aberta para o endereço desta mensagem.");
+  return ring;
+}
+
+async function decryptBody(m: ApiMessage, keys: Unlocked): Promise<string> {
+  if (!m.Body) return "";
+  const { data } = await decrypt({
+    message: await readMessage({ armoredMessage: m.Body }),
+    decryptionKeys: ringFor(keys, m.AddressID).read,
+    format: "utf8",
+  });
+  const raw = data as string;
+  const mime = (m.MIMEType ?? "text/plain").toLowerCase();
+  if (mime === "text/html") return htmlToText(raw);
+  if (mime.startsWith("multipart/")) return mimeToText(raw);
+  return raw;
+}
+
+export function htmlToText(html: string): string {
+  const hidden = new Set(["head", "script", "style", "template", "title"]);
+  const blocks = new Set(["br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "blockquote"]);
+  let depth = 0;
+  const parts: string[] = [];
+  const parser = new Parser(
+    {
+      onopentag(name) {
+        if (hidden.has(name)) depth++;
+        else if (!depth && blocks.has(name)) parts.push("\n");
+      },
+      onclosetag(name) {
+        if (hidden.has(name)) depth = Math.max(0, depth - 1);
+      },
+      ontext(text) {
+        if (!depth) parts.push(text);
+      },
+    },
+    { decodeEntities: true },
+  );
+  parser.end(html);
+  return parts.join("").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// PGP/MIME bodies arrive as a whole MIME message. Prefer the first text/plain
+// part, then text/html.
+export function mimeToText(raw: string): string {
+  const parts: { type: string; body: string }[] = [];
+  const walk = (entity: string) => {
+    const split = entity.search(/\r?\n\r?\n/);
+    if (split < 0) return;
+    const head = entity.slice(0, split).replace(/\r?\n[ \t]+/g, " ");
+    const body = entity.slice(split).replace(/^\r?\n\r?\n/, "");
+    const type = /content-type:\s*([^;\s]+)/i.exec(head)?.[1]?.toLowerCase() ?? "text/plain";
+    const boundary = /boundary="?([^";\r\n]+)"?/i.exec(head)?.[1];
+    if (type.startsWith("multipart/") && boundary) {
+      for (const child of body.split(`--${boundary}`).slice(1)) {
+        if (child.startsWith("--")) break;
+        walk(child.replace(/^\r?\n/, ""));
+      }
+      return;
+    }
+    const encoding = /content-transfer-encoding:\s*([^\s;]+)/i.exec(head)?.[1]?.toLowerCase();
+    parts.push({ type, body: decodeTransfer(body, encoding) });
+  };
+  walk(raw);
+  const plain = parts.find((p) => p.type === "text/plain");
+  if (plain) return plain.body;
+  const html = parts.find((p) => p.type === "text/html");
+  return html ? htmlToText(html.body) : "";
+}
+
+function decodeTransfer(body: string, encoding: string | undefined): string {
+  if (encoding === "base64") {
+    try {
+      return new TextDecoder().decode(Uint8Array.from(atob(body.replace(/\s+/g, "")), (c) => c.charCodeAt(0)));
+    } catch {
+      return body;
+    }
+  }
+  if (encoding === "quoted-printable") {
+    const bytes = body
+      .replace(/=\r?\n/g, "")
+      .replace(/=([0-9A-F]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+    return new TextDecoder().decode(Uint8Array.from(bytes, (c) => c.charCodeAt(0)));
+  }
+  return body;
+}
+
+function truncate(text: string, max: number) {
+  const value = clean(text);
+  return { text: value.slice(0, max), truncated: value.length > max };
+}
+
+export async function read(tokens: Tokens, keys: Unlocked, id: string, maxChars = MAX_TEXT) {
+  const m = await getMessage(tokens, id);
+  const body = truncate(await decryptBody(m, keys), maxChars);
+  return { ...summary(m), body: body.text, body_truncated: body.truncated };
+}
+
+// conversations.go: the thread's metadata, then the newest bodies one by one,
+// bounded so a long thread stays inside the plan's subrequest budget.
+export async function readThread(tokens: Tokens, keys: Unlocked, id: string, maxMessages: number) {
+  const r = await call<{ Conversation: { Subject: string }; Messages: ApiMessage[] }>(
+    tokens,
+    "GET",
+    `/mail/v4/conversations/${protonId(id)}`,
+  );
+  const newest = [...r.Messages].sort((a, b) => a.Time - b.Time).slice(-maxMessages);
+  const messages = [];
+  for (const meta of newest) {
+    const full = await getMessage(tokens, meta.ID);
+    const body = truncate(await decryptBody(full, keys), 4_000);
+    messages.push({ ...summary(full), body: body.text, body_truncated: body.truncated });
+  }
+  return {
+    thread_id: id,
+    subject: clean(r.Conversation.Subject),
+    total_messages: r.Messages.length,
+    omitted: r.Messages.length - newest.length,
+    messages,
+  };
+}
+
+type BatchResponse = { Responses?: { ID: string; Response: { Code: number; Error?: string } }[] };
+
+async function batch(tokens: Tokens, path: string, ids: string[], fields: Record<string, unknown> = {}) {
+  const r = await call<BatchResponse>(tokens, "PUT", path, { body: { ...fields, IDs: ids } });
+  const refused = (r.Responses ?? []).filter((x) => x.Response.Code !== 1000).map((x) => ({ id: x.ID, reason: x.Response.Error ?? "recusado" }));
+  return { changed: ids.length - refused.length, refused };
+}
+
+export function move(tokens: Tokens, ids: string[], target: MoveTarget) {
+  return batch(tokens, "/mail/v4/messages/label", ids, { LabelID: MOVE_TARGETS[target] });
+}
+
+export function mark(tokens: Tokens, ids: string[], state: "read" | "unread") {
+  return batch(tokens, `/mail/v4/messages/${state}`, ids);
+}
+
+// ---- Composing and sending ----
+
+export type Draft = {
+  addressId: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  body: string;
+  parentId?: string;
+  action?: 0 | 1;
+};
+
+const EMAIL = /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/;
+
+export function normalizeAddresses(list: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of list) {
+    const value = raw.trim();
+    if (!EMAIL.test(value)) throw new Error(`Endereço inválido: ${value}`);
+    const key = value.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(value);
+  }
+  return out;
+}
+
+export function sendingAddress(keys: Unlocked): AddressRing {
+  const usable = [...keys.addresses.values()]
+    .filter((r) => r.address.Status === 1 && r.address.Send === 1 && r.write)
+    .sort((a, b) => a.address.Order - b.address.Order);
+  const ring = usable[0];
+  if (!ring) throw new Error("Nenhum endereço com chave de envio aberta.");
+  return ring;
+}
+
+function quote(m: ApiMessage, text: string) {
+  const when = new Date(m.Time * 1000).toISOString().slice(0, 16).replace("T", " ");
+  const quoted = clean(text).slice(0, MAX_TEXT).split("\n").map((line) => `> ${line}`).join("\n");
+  return `\n\nEm ${when} UTC, ${person(m.Sender)} escreveu:\n${quoted}`;
+}
+
+// The reply's recipients are computed here, from the parent, not taken from
+// the model: Reply-To if set, else the sender; reply-all adds To and Cc,
+// minus the owner's own addresses.
+export async function replyDraft(tokens: Tokens, keys: Unlocked, parentId: string, text: string, all: boolean): Promise<Draft> {
+  const parent = await getMessage(tokens, parentId);
+  const own = new Set([...keys.addresses.values()].map((r) => r.address.Email.toLowerCase()));
+  const primary = parent.ReplyTos && parent.ReplyTos.length > 0 ? parent.ReplyTos : [parent.Sender];
+  const fromParent = (list: Correspondent[]) => list.map((c) => c.Address).filter((a) => !own.has(a.toLowerCase()));
+  let to = fromParent(primary);
+  let cc = all ? fromParent([...parent.ToList, ...parent.CCList]) : [];
+  if (to.length === 0) to = fromParent(parent.ToList);
+  to = normalizeAddresses(to);
+  cc = normalizeAddresses(cc).filter((a) => !to.some((t) => t.toLowerCase() === a.toLowerCase()));
+  const ring = keys.addresses.get(parent.AddressID)?.write ? keys.addresses.get(parent.AddressID)! : sendingAddress(keys);
+  const subject = /^re:/i.test(parent.Subject) ? parent.Subject : `Re: ${parent.Subject}`;
+  return {
+    addressId: ring.address.ID,
+    to,
+    cc,
+    bcc: [],
+    subject: clean(subject),
+    body: text + quote(parent, await decryptBody(parent, keys)),
+    parentId,
+    action: all ? 1 : 0,
+  };
+}
+
+const PKG_INTERNAL = 1;
+const PKG_CLEAR = 4;
+const KEY_FLAG_NO_ENCRYPT = 4;
+const NO_KEYS_CODES = new Set([33101, 33102, 33103]);
+
+type ApiPublicKey = { PublicKey: string; Flags: number; Source?: number };
+type Plan = { email: string; kind: typeof PKG_INTERNAL | typeof PKG_CLEAR; key?: PublicKey };
+
+export class RecipientRefused extends Error {}
+
+// recipients.go planRecipient, reduced to what this server sends: Proton
+// mailboxes (end-to-end, type 1) and plain external addresses (type 4).
+// Anything that would need PGP, a password, signing or MIME is refused.
+async function planRecipient(tokens: Tokens, email: string, signExternal: boolean): Promise<Plan> {
+  const contacts = await call<{ ContactEmails: { Defaults: number }[] }>(tokens, "GET", "/contacts/v4/contacts/emails", {
+    query: new URLSearchParams({ Email: email }),
+  });
+  if (contacts.ContactEmails.some((c) => c.Defaults !== 1)) {
+    throw new RecipientRefused(`O contato ${email} tem configurações próprias de envio (chave ou criptografia). Envie pelo app da Proton.`);
+  }
+  let keys: { Address?: { Keys: ApiPublicKey[] }; Unverified?: { Keys: ApiPublicKey[] } };
+  try {
+    keys = await call(tokens, "GET", "/core/v4/keys/all", { query: new URLSearchParams({ Email: email, InternalOnly: "0" }) });
+  } catch (error) {
+    if (error instanceof ProtonError && NO_KEYS_CODES.has(error.code)) keys = {};
+    else throw error;
+  }
+  const capable = (k: ApiPublicKey) => (k.Flags & KEY_FLAG_NO_ENCRYPT) === 0;
+  const proton = keys.Address?.Keys.find(capable) ?? keys.Unverified?.Keys.find((k) => (k.Source ?? 0) === 0 && capable(k));
+  if (proton) return { email, kind: PKG_INTERNAL, key: await readKey({ armoredKey: proton.PublicKey }) };
+  if (keys.Unverified?.Keys.some(capable)) {
+    throw new RecipientRefused(`${email} publica uma chave PGP própria. Envie pelo app da Proton.`);
+  }
+  if (signExternal) {
+    throw new RecipientRefused(`Sua conta assina mensagens externas, e este servidor não monta PGP/MIME. ${email} não foi enviado.`);
+  }
+  return { email, kind: PKG_CLEAR };
+}
+
+async function encryptToSelf(text: string, key: PrivateKey): Promise<string> {
+  return encrypt({ message: await createMessage({ text }), encryptionKeys: key.toPublic(), signingKeys: key, format: "armored" }) as Promise<string>;
+}
+
+export type SendResult = { draftId: string; recipients: number };
+
+// Each recipient costs two lookups; the plan allows 50 subrequests per call.
+export const MAX_RECIPIENTS = 15;
+
+function writeRing(keys: Unlocked, draft: Draft): AddressRing & { write: PrivateKey } {
+  const ring = keys.addresses.get(draft.addressId);
+  if (!ring?.write) throw new Error("A chave de envio do endereço não está aberta.");
+  return ring as AddressRing & { write: PrivateKey };
+}
+
+// drafts.go DraftCreate: the body encrypted to the sender's own key.
+export async function saveDraft(tokens: Tokens, keys: Unlocked, draft: Draft): Promise<string> {
+  const ring = writeRing(keys, draft);
+  const list = (emails: string[]) => emails.map((Address) => ({ Address, Name: Address }));
+  const name = ring.address.DisplayName || ring.address.Email;
+  const created = await call<{ Message: { ID: string } }>(tokens, "POST", "/mail/v4/messages", {
+    body: {
+      Message: {
+        ToList: list(draft.to),
+        CCList: list(draft.cc),
+        BCCList: list(draft.bcc),
+        Subject: draft.subject,
+        Sender: { Address: ring.address.Email, Name: name },
+        Body: await encryptToSelf(draft.body, ring.write),
+        MIMEType: "text/plain",
+        AddressID: ring.address.ID,
+        Flags: 0,
+      },
+      ...(draft.parentId ? { ParentID: draft.parentId, Action: draft.action ?? 0 } : {}),
+    },
+  });
+  return created.Message.ID;
+}
+
+export async function send(tokens: Tokens, keys: Unlocked, draft: Draft, onDraftCreated: (id: string) => Promise<void>): Promise<SendResult> {
+  const writeKey = writeRing(keys, draft).write;
+  const all = [...draft.to, ...draft.cc, ...draft.bcc];
+  if (all.length === 0) throw new Error("A mensagem não tem destinatários.");
+  if (all.length > MAX_RECIPIENTS) throw new Error(`No máximo ${MAX_RECIPIENTS} destinatários por mensagem.`);
+
+  const settings = await call<{ MailSettings: { Sign: number } }>(tokens, "GET", "/mail/v4/settings");
+  const plans: Plan[] = [];
+  for (const email of all) plans.push(await planRecipient(tokens, email, settings.MailSettings.Sign === 1));
+
+  const draftId = await saveDraft(tokens, keys, draft);
+  await onDraftCreated(draftId);
+  // send_packages.go: one text/plain package, the body encrypted once under a
+  // fresh session key and signed by the sender; each Proton recipient gets the
+  // session key wrapped to their key, plain recipients get it handed to Proton.
+  const sessionKey = await generateSessionKey({ encryptionKeys: writeKey.toPublic() });
+  const encrypted = (await encrypt({
+    message: await createMessage({ text: draft.body }),
+    sessionKey,
+    signingKeys: writeKey,
+    format: "binary",
+  })) as Uint8Array;
+  const addresses: Record<string, unknown> = {};
+  let kind = 0;
+  for (const p of plans) {
+    kind |= p.kind;
+    if (p.kind === PKG_INTERNAL && p.key) {
+      const packet = (await encryptSessionKey({ ...sessionKey, encryptionKeys: p.key, format: "binary" })) as Uint8Array;
+      addresses[p.email] = { Type: PKG_INTERNAL, BodyKeyPacket: toBase64(packet), Signature: 0 };
+    } else {
+      addresses[p.email] = { Type: PKG_CLEAR, Signature: 0 };
+    }
+  }
+  const pkg: Record<string, unknown> = { Addresses: addresses, MIMEType: "text/plain", Type: kind, Body: toBase64(encrypted) };
+  if (kind & PKG_CLEAR) pkg.BodyKey = { Key: toBase64(sessionKey.data), Algorithm: sessionKey.algorithm };
+
+  await call(tokens, "POST", `/mail/v4/messages/${protonId(draftId)}`, {
+    body: { ExpirationTime: null, AutoSaveContacts: 0, Packages: [pkg] },
+  });
+  return { draftId, recipients: plans.length };
+}

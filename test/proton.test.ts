@@ -1,0 +1,289 @@
+import { env } from "cloudflare:workers";
+import { reset, runInDurableObject } from "cloudflare:test";
+import { decrypt, readKey, readMessage, readPrivateKey, decryptSessionKeys } from "openpgp";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Mailbox } from "../src/mailbox";
+import { unlock } from "../src/proton/keys";
+import { htmlToText, mimeToText } from "../src/proton/mail";
+import { fromBase64, openForkPayload, unwrapKeyPassword, wrapKeyPassword } from "../src/proton/sealing";
+import pqPrivate from "./fixtures/postquantum-private.asc";
+import pqPublic from "./fixtures/postquantum-public.asc";
+import { type FakeAccount, fakeAccount, forkKeyFrom, lockedCopy, MSG_ID } from "./fake-proton";
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await reset();
+});
+
+describe("golden vectors from proton-cli v5.6.0", () => {
+  it("opens a fork payload sealed by Proton's own WebCrypto code (account/fork/fork_test.go)", async () => {
+    const key = fromBase64("AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw=");
+    const sealed = "BRAbJjE8R1JdaHN+iZSfqt6mHGnTF0wv2CvRVoV1gK6gun/i10M6vrpRzTr3Lf0tGy69IAQBHmxTMfmx0d+3K3P+7U1Q1hZiBfSi5ScbwC/74RKzgrXiJXjYaHhvcpxIg28=";
+    expect(await openForkPayload(key, sealed)).toBe("20ssOkPNuXPd1Q0ROdPTLZ5NpUuCcjO");
+  });
+
+  it("wraps and unwraps the key password with the session's client key", async () => {
+    const clientKey = crypto.getRandomValues(new Uint8Array(32));
+    const blob = await wrapKeyPassword("the-salted-key-password-31-bytes", clientKey);
+    expect(blob).not.toContain("salted");
+    expect(await unwrapKeyPassword(blob, clientKey)).toBe("the-salted-key-password-31-bytes");
+    await expect(unwrapKeyPassword(blob, crypto.getRandomValues(new Uint8Array(32)))).rejects.toThrow();
+  });
+
+  it("reads a post-quantum (v6 ML-DSA/ML-KEM) public key", async () => {
+    const key = await readKey({ armoredKey: pqPublic });
+    expect(key.getFingerprint()).toMatch(/^[0-9a-f]+$/);
+  });
+
+  it("unlocks a post-quantum account the way the CLI does", async () => {
+    const locked = await lockedCopy(pqPrivate, "kp");
+    const user = { ID: "u", Name: "u", Email: "u@proton.me", Keys: [{ ID: "k", PrivateKey: locked, Active: 1, Primary: 1 }] };
+    const address = { ID: "a", Email: "u@proton.me", DisplayName: "", Status: 1, Send: 1, Receive: 1, Order: 1, Keys: [{ ID: "ak", PrivateKey: locked, Active: 1, Primary: 1 }] };
+    const opened = await unlock(user, [address], "kp");
+    expect(opened.addresses.get("a")?.write).toBeDefined();
+  });
+});
+
+describe("message text", () => {
+  it("drops scripts and styles from HTML", () => {
+    expect(htmlToText("<style>x{}</style><p>Oi</p><script>alert(1)</script><p>tchau</p>")).toBe("Oi\ntchau");
+  });
+
+  it("takes the text part of a MIME body", () => {
+    const raw = 'Content-Type: multipart/alternative; boundary="b"\r\n\r\n--b\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nOl=C3=A1\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>x</p>\r\n--b--\r\n';
+    expect(mimeToText(raw).trim()).toBe("Olá");
+  });
+});
+
+function owner() {
+  return env.MAILBOX.get(env.MAILBOX.idFromName("owner"));
+}
+
+async function enroll(account: FakeAccount) {
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => account.handler(new Request(input, init)));
+  const stub = owner();
+  const started = await stub.startEnrollment();
+  if (!started.ok) throw new Error(started.error);
+  expect(started.value.code).toMatch(/^0:8FJ3K2QP:[A-Za-z0-9+/=]+:Other$/);
+  expect(await stub.pollEnrollment(started.value.enrollId)).toEqual({ state: "waiting" });
+  account.forkKey = forkKeyFrom(started.value.code);
+  account.forkApproved = true;
+  return stub.pollEnrollment(started.value.enrollId);
+}
+
+describe("Proton session through the Mailbox", () => {
+  it("signs in with the QR fork, stores only the wrapped key password and reads mail", async () => {
+    const account = await fakeAccount();
+    expect(await enroll(account)).toEqual({ state: "done", email: account.email });
+    const stored = await runInDurableObject(owner(), (_: Mailbox, state) =>
+      state.storage.sql.exec<{ key_blob: string }>("SELECT key_blob FROM session").one(),
+    );
+    expect(stored.key_blob).not.toContain("20ssOk");
+
+    const found = await owner().search({ folder: "inbox", page: 0, pageSize: 20 });
+    expect(found.ok && found.value.messages[0]?.subject).toBe("Fatura de novembro");
+
+    const read = await owner().read(MSG_ID);
+    expect(read.ok && read.value.body).toBe("Olá\nSegue a fatura.");
+  });
+
+  it("refuses and revokes a session for any other Proton account", async () => {
+    const account = await fakeAccount("someone@proton.me");
+    const step = await enroll(account);
+    expect(step.state).toBe("failed");
+    expect(account.requests.some((r) => r.method === "DELETE" && r.path === "/core/v4/auth")).toBe(true);
+    expect(await owner().status()).toEqual({ enrolled: false });
+  });
+
+  it("renews an expired access token once and keeps working", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    account.expireAccessOnce = true;
+    const found = await owner().search({ folder: "inbox", page: 0, pageSize: 20 });
+    expect(found.ok).toBe(true);
+    expect(account.requests.filter((r) => r.path === "/auth/v4/refresh")).toHaveLength(1);
+  });
+
+  it("replies to the Reply-To and Cc, sends once, and each recipient can read it", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const prepared = await owner().prepareReply(MSG_ID, "Recebido, obrigado.", true);
+    if (!prepared.ok) throw new Error(prepared.error);
+    const fields = Object.fromEntries(prepared.value.fields.map((f) => [f.label, f.value]));
+    expect(fields.Para).toBe("faturas@example.com");
+    expect(fields.Cc).toBe("friend@proton.me");
+    expect(fields.Assunto).toBe("Re: Fatura de novembro");
+    expect(account.sent.draft).toBeUndefined();
+
+    const wrong = await owner().confirm(prepared.value.actionId, "send", "x".repeat(43));
+    expect(wrong.ok).toBe(false);
+    const sent = await owner().confirm(prepared.value.actionId, "send", prepared.value.nonce);
+    expect(sent).toEqual({ ok: true, value: "Enviado para 2 destinatário(s)." });
+    const again = await owner().confirm(prepared.value.actionId, "send", prepared.value.nonce);
+    expect(again).toEqual({ ok: false, error: "Esta ação já foi confirmada." });
+
+    const [pkg] = account.sent.packages as {
+      Type: number; Body: string; BodyKey: { Key: string; Algorithm: string };
+      Addresses: Record<string, { Type: number; BodyKeyPacket?: string }>;
+    }[];
+    expect(pkg!.Type).toBe(1 | 4);
+    expect(pkg!.Addresses["faturas@example.com"]).toEqual({ Type: 4, Signature: 0 });
+
+    // The Proton recipient: their key packet plus the shared body.
+    const internal = pkg!.Addresses["friend@proton.me"]!;
+    const joined = new Uint8Array([...fromBase64(internal.BodyKeyPacket!), ...fromBase64(pkg!.Body)]);
+    const forFriend = await decrypt({ message: await readMessage({ binaryMessage: joined }), decryptionKeys: account.friendKey });
+    expect(forFriend.data).toContain("Recebido, obrigado.");
+    expect(forFriend.data).toContain("> Olá");
+
+    // The plain recipient: Proton gets the session key and decrypts for them.
+    const cleartext = await decrypt({
+      message: await readMessage({ binaryMessage: fromBase64(pkg!.Body) }),
+      sessionKeys: { data: fromBase64(pkg!.BodyKey.Key), algorithm: pkg!.BodyKey.Algorithm as "aes256" },
+      verificationKeys: account.addressKey.toPublic(),
+      expectSigned: true,
+    });
+    expect(cleartext.data).toContain("Recebido, obrigado.");
+
+    // The draft is stored encrypted to the sender.
+    const draft = (account.sent.draft as { Message: { Body: string } }).Message;
+    const keys = await decryptSessionKeys({ message: await readMessage({ armoredMessage: draft.Body }), decryptionKeys: account.addressKey });
+    expect(keys.length).toBeGreaterThan(0);
+  });
+
+  it("moves to trash and marks read only after the click", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const move = await owner().prepareMove([MSG_ID], "trash");
+    if (!move.ok) throw new Error(move.error);
+    expect(account.requests.some((r) => r.path === "/mail/v4/messages/label")).toBe(false);
+    expect(await owner().confirm(move.value.actionId, "mark", move.value.nonce)).toEqual({ ok: false, error: "Esta confirmação não serve para esta ação." });
+    expect(await owner().confirm(move.value.actionId, "move", move.value.nonce)).toEqual({ ok: true, value: "1 mensagem(ns) movida(s) para trash." });
+    const label = account.requests.find((r) => r.path === "/mail/v4/messages/label");
+    expect(label?.body).toEqual({ LabelID: "3", IDs: [MSG_ID] });
+  });
+});
+
+
+describe("through the MCP tools the clients call", () => {
+  it("searches, reads, prepares a reply, and sends only with the nonce from _meta", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const { Client } = await import("@modelcontextprotocol/client");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/server");
+    const { createServer } = await import("../src/mcp");
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createServer().connect(serverSide);
+    const client = new Client({ name: "test", version: "1.0.0" });
+    await client.connect(clientSide);
+    type Result = { content: { text: string }[]; structuredContent?: Record<string, unknown>; _meta?: Record<string, unknown>; isError?: boolean };
+    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args }) as Promise<Result>;
+
+    const found = await call("search_mail", { folder: "inbox", keyword: "fatura" });
+    expect(found.isError).toBeFalsy();
+    expect(JSON.parse(found.content[0]!.text).messages[0].message_id).toBe(MSG_ID);
+
+    const read = await call("read_mail", { message_id: MSG_ID });
+    expect(JSON.parse(read.content[0]!.text).body).toBe("Olá\nSegue a fatura.");
+
+    const prepared = await call("prepare_reply", { message_id: MSG_ID, body: "Pago." });
+    expect(prepared.isError).toBeFalsy();
+    const nonce = prepared._meta?.["proton-mail/nonce"] as string;
+    const actionId = prepared.structuredContent?.actionId as string;
+    expect(prepared.content[0]!.text).not.toContain(nonce);
+    expect(prepared.structuredContent?.confirmTool).toBe("confirm_send");
+    expect(account.sent.packages).toBeUndefined();
+
+    const sent = await call("confirm_send", { actionId, nonce });
+    expect(sent.content[0]!.text).toBe("Enviado para 1 destinatário(s).");
+    expect(account.sent.packages).toHaveLength(1);
+
+    const draft = await call("prepare_draft", { to: ["friend@proton.me"], subject: "Ideia", body: "Rascunho." });
+    const saved = await call("confirm_draft", {
+      actionId: draft.structuredContent?.actionId, nonce: draft._meta?.["proton-mail/nonce"],
+    });
+    expect(saved.content[0]!.text).toBe("Rascunho salvo na pasta Rascunhos da Proton.");
+  });
+
+  it("refuses enrollment when the owner's address key does not open, and says why", async () => {
+    const account = await fakeAccount();
+    account.breakAddressToken = true;
+    const step = await enroll(account);
+    expect(step.state).toBe("failed");
+    expect(step.state === "failed" && step.reason).toContain("token");
+    expect(await owner().status()).toEqual({ enrolled: false });
+  });
+});
+
+const OWNER_TOKEN = "test-owner-token-0123456789abcdefghijklmnop";
+
+describe("connecting a client with the owner token", () => {
+  it("hands claude.ai an authorization code only with the right token, without any Proton step", async () => {
+    const { exports } = await import("cloudflare:workers");
+    const base = new URL(env.MCP_RESOURCE).origin;
+    const redirect = "https://claude.ai/api/mcp/auth_callback";
+    const registered = await exports.default.fetch(`${base}/oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_name: "Claude", redirect_uris: [redirect], token_endpoint_auth_method: "none" }),
+    });
+    const { client_id } = (await registered.json()) as { client_id: string };
+    const query = new URLSearchParams({
+      response_type: "code", client_id, redirect_uri: redirect, state: "s1",
+      code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256", resource: env.MCP_RESOURCE,
+    });
+    const approve = async (token: string) => {
+      const consent = await exports.default.fetch(`${base}/authorize?${query}`);
+      const cookie = consent.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+      const page = await consent.text();
+      expect(page).not.toContain("<svg");
+      const handle = /name="handle" value="([^"]+)"/.exec(page)![1]!;
+      return exports.default.fetch(`${base}/authorize?${query}`, {
+        method: "POST", redirect: "manual", headers: { Cookie: cookie },
+        body: new URLSearchParams({ handle, decision: "approve", token }),
+      });
+    };
+    expect((await approve("x".repeat(43))).status).toBe(403);
+    const ok = await approve(OWNER_TOKEN);
+    expect(ok.status).toBe(302);
+    const location = new URL(ok.headers.get("Location")!);
+    expect(location.origin + location.pathname).toBe(redirect);
+    expect(location.searchParams.get("code")).toBeTruthy();
+  });
+});
+
+describe("/admin, the Proton sign-in", () => {
+  const base = () => new URL(env.MCP_RESOURCE).origin;
+
+  it("does not exist unless ENROLL_OPEN is 1", async () => {
+    const { exports } = await import("cloudflare:workers");
+    expect((await exports.default.fetch(`${base()}/admin`)).status).toBe(404);
+    expect((await exports.default.fetch(`${base()}/admin/enroll`, { method: "POST", body: "{}" })).status).toBe(404);
+  });
+
+  it("when open, asks for the token, shows the QR and finishes the sign-in", async () => {
+    const { defaultHandler } = await import("../src/auth");
+    const open = { ...env, ENROLL_OPEN: "1" } as Parameters<typeof defaultHandler.fetch>[1];
+    const account = await fakeAccount();
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => account.handler(new Request(input, init)));
+    const post = (path: string, body: BodyInit, type?: string) =>
+      defaultHandler.fetch(new Request(`${base()}${path}`, { method: "POST", body, headers: type ? { "Content-Type": type } : {} }), open);
+
+    expect((await post("/admin", new URLSearchParams({ token: "x".repeat(43) }))).status).toBe(403);
+    expect(account.requests).toHaveLength(0);
+
+    const html = await (await post("/admin", new URLSearchParams({ token: OWNER_TOKEN }))).text();
+    expect(html).toContain("<svg");
+    const enrollId = /enrollId: "([^"]+)"/.exec(html)![1]!;
+    const poll = async () => (await post("/admin/enroll", JSON.stringify({ enrollId }), "application/json")).json();
+    expect(await poll()).toEqual({ state: "waiting" });
+
+    const row = await runInDurableObject(owner(), (_: Mailbox, state) =>
+      state.storage.sql.exec<{ fork_key: string }>("SELECT fork_key FROM enrollments").one(),
+    );
+    account.forkKey = fromBase64(row.fork_key);
+    account.forkApproved = true;
+    expect(await poll()).toEqual({ state: "done", email: account.email });
+    expect(await owner().status()).toEqual({ enrolled: true, email: account.email });
+  });
+});
