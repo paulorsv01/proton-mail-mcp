@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { decrypt, readKey, readMessage, readPrivateKey, decryptSessionKeys } from "openpgp";
+import { decrypt, readKey, readMessage, decryptSessionKeys } from "openpgp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Mailbox } from "../src/mailbox";
 import { unlock } from "../src/proton/keys";
@@ -8,7 +8,21 @@ import { htmlToText, mimeToText } from "../src/proton/mail";
 import { fromBase64, openForkPayload, unwrapKeyPassword, wrapKeyPassword } from "../src/proton/sealing";
 import pqPrivate from "./fixtures/postquantum-private.asc";
 import pqPublic from "./fixtures/postquantum-public.asc";
-import { ATT_ID, ATTACHMENT_TEXT, type FakeAccount, fakeAccount, forkKeyFrom, lockedCopy, MSG_ID, THREAD_ID } from "./fake-proton";
+import {
+  ALIAS_MSG_ID,
+  ATT_ID,
+  ATTACHMENT_TEXT,
+  EXISTING_DRAFT_ID,
+  type FakeAccount,
+  fakeAccount,
+  forkKeyFrom,
+  lockedCopy,
+  MSG_ID,
+  NEWS_LINK_ID,
+  NEWS_MAILTO_ID,
+  NEWS_ONECLICK_ID,
+  THREAD_ID,
+} from "./fake-proton";
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -82,10 +96,13 @@ describe("Proton session through the Mailbox", () => {
     expect(stored.key_blob).not.toContain("20ssOk");
 
     const found = await owner().search({ folder: "inbox", page: 0, pageSize: 20 });
-    expect(found.ok && found.value.messages[0]?.subject).toBe("Fatura de novembro");
+    expect(found.ok && "messages" in found.value && found.value.messages?.[0]?.subject).toBe("Fatura de novembro");
 
     const read = await owner().read(MSG_ID);
     expect(read.ok && read.value.body).toBe("Olá\nSegue a fatura.");
+    expect(read.ok && read.value.starred).toBe(true);
+    expect(read.ok && read.value.reply_to).toEqual(["faturas@example.com"]);
+    expect(read.ok && read.value.delivered_to).toBe(account.email);
   });
 
   it("refuses and revokes a session for any other Proton account", async () => {
@@ -165,7 +182,6 @@ describe("Proton session through the Mailbox", () => {
   });
 });
 
-
 describe("through the MCP tools the clients call", () => {
   it("searches, reads, prepares a reply, and sends only with the nonce from _meta", async () => {
     const account = await fakeAccount();
@@ -192,6 +208,7 @@ describe("through the MCP tools the clients call", () => {
     const nonce = prepared._meta?.["proton-mail/nonce"] as string;
     const actionId = prepared.structuredContent?.actionId as string;
     expect(prepared.content[0]!.text).not.toContain(nonce);
+    expect(prepared.content[0]!.text).toContain(`/confirm/${actionId}`);
     expect(prepared.structuredContent?.confirmTool).toBe("confirm_send");
     expect(account.sent.packages).toBeUndefined();
 
@@ -219,14 +236,13 @@ describe("through the MCP tools the clients call", () => {
 const OWNER_TOKEN = "test-owner-token-0123456789abcdefghijklmnop";
 
 describe("connecting a client with the owner token", () => {
-  it("hands claude.ai an authorization code only with the right token, without any Proton step", async () => {
+  async function authorizeFlow(redirect: string, clientName: string) {
     const { exports } = await import("cloudflare:workers");
     const base = new URL(env.MCP_RESOURCE).origin;
-    const redirect = "https://claude.ai/api/mcp/auth_callback";
     const registered = await exports.default.fetch(`${base}/oauth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ client_name: "Claude", redirect_uris: [redirect], token_endpoint_auth_method: "none" }),
+      body: JSON.stringify({ client_name: clientName, redirect_uris: [redirect], token_endpoint_auth_method: "none" }),
     });
     const { client_id } = (await registered.json()) as { client_id: string };
     const query = new URLSearchParams({
@@ -244,12 +260,90 @@ describe("connecting a client with the owner token", () => {
         body: new URLSearchParams({ handle, decision: "approve", token }),
       });
     };
+    return { approve };
+  }
+
+  it("hands claude.ai an authorization code only with the right token, without any Proton step", async () => {
+    const redirect = "https://claude.ai/api/mcp/auth_callback";
+    const { approve } = await authorizeFlow(redirect, "Claude");
     expect((await approve("x".repeat(43))).status).toBe(403);
     const ok = await approve(OWNER_TOKEN);
     expect(ok.status).toBe(302);
     const location = new URL(ok.headers.get("Location")!);
     expect(location.origin + location.pathname).toBe(redirect);
     expect(location.searchParams.get("code")).toBeTruthy();
+  });
+
+  it("allows loopback OAuth redirects for Claude Code and Codex CLI", async () => {
+    const redirect = "http://127.0.0.1:43210/callback";
+    const { approve } = await authorizeFlow(redirect, "Codex CLI");
+    const ok = await approve(OWNER_TOKEN);
+    expect(ok.status).toBe(302);
+    const location = new URL(ok.headers.get("Location")!);
+    expect(location.origin + location.pathname).toBe(redirect);
+    expect(location.searchParams.get("code")).toBeTruthy();
+  });
+});
+
+describe("web confirmation page (/confirm/<id>) for CLI clients", () => {
+  it("hides action details until unlocked with the owner token, then lets the owner edit and confirm", async () => {
+    const { exports } = await import("cloudflare:workers");
+    const base = new URL(env.MCP_RESOURCE).origin;
+    const account = await fakeAccount();
+    await enroll(account);
+
+    const prepared = await owner().prepareNew({ to: ["friend@proton.me"], cc: [], bcc: [], subject: "Assunto", body: "Corpo original" });
+    if (!prepared.ok) throw new Error(prepared.error);
+    const url = `${base}/confirm/${prepared.value.actionId}`;
+
+    // Unauthenticated GET must not leak the subject or body.
+    const locked = await exports.default.fetch(url);
+    expect(locked.status).toBe(200);
+    const lockedHtml = await locked.text();
+    expect(lockedHtml).toContain("Owner token");
+    expect(lockedHtml).not.toContain("Corpo original");
+
+    // Wrong token is refused.
+    const bad = await exports.default.fetch(url, {
+      method: "POST",
+      body: new URLSearchParams({ step: "unlock", token: "x".repeat(43) }),
+    });
+    expect(bad.status).toBe(403);
+
+    // Unlocking sets an HttpOnly SameSite=Strict cookie.
+    const unlockRes = await exports.default.fetch(url, {
+      method: "POST",
+      redirect: "manual",
+      body: new URLSearchParams({ step: "unlock", token: OWNER_TOKEN }),
+    });
+    expect(unlockRes.status).toBe(303);
+    const cookie = unlockRes.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+    expect(cookie).toContain("pm_owner=");
+
+    // Now the owner sees the action with a CSRF token.
+    const previewRes = await exports.default.fetch(url, { headers: { Cookie: cookie } });
+    expect(previewRes.status).toBe(200);
+    const previewHtml = await previewRes.text();
+    expect(previewHtml).toContain("Corpo original");
+    const csrf = /name="csrf" value="([^"]+)"/.exec(previewHtml)![1]!;
+
+    // Submitting with an invalid CSRF is refused.
+    const badCsrf = await exports.default.fetch(url, {
+      method: "POST",
+      headers: { Cookie: cookie },
+      body: new URLSearchParams({ csrf: "00".repeat(32), decision: "confirm" }),
+    });
+    expect(badCsrf.status).toBe(403);
+
+    // Owner edits the body and confirms.
+    const confirmed = await exports.default.fetch(url, {
+      method: "POST",
+      headers: { Cookie: cookie },
+      body: new URLSearchParams({ csrf, decision: "confirm", subject: "Assunto editado", body: "Corpo editado" }),
+    });
+    expect(confirmed.status).toBe(200);
+    expect(await confirmed.text()).toContain("Sent to 1 recipient(s).");
+    expect((account.sent.draft as { Message: { Subject: string } }).Message.Subject).toBe("Assunto editado");
   });
 });
 
@@ -314,7 +408,7 @@ describe("sending when the token expires halfway", () => {
   });
 });
 
-describe("folders, labels, stars, threads, forwarding and attachments", () => {
+describe("folders, labels, stars, threads, forwarding, attachments, contacts, aliases, drafts, schedule and unsubscribe", () => {
   async function tools() {
     const { Client } = await import("@modelcontextprotocol/client");
     const { InMemoryTransport } = await import("@modelcontextprotocol/server");
@@ -328,28 +422,30 @@ describe("folders, labels, stars, threads, forwarding and attachments", () => {
       structuredContent?: Record<string, unknown>; _meta?: Record<string, unknown>; isError?: boolean;
     };
     const call = (name: string, args: Record<string, unknown> = {}) => client.callTool({ name, arguments: args }) as Promise<Result>;
-    const confirm = async (prepared: Result) => {
+    const confirm = async (prepared: Result, extra: Record<string, unknown> = {}) => {
       expect(prepared.isError, prepared.content[0]?.text).toBeFalsy();
       return call(prepared.structuredContent!.confirmTool as string, {
-        actionId: prepared.structuredContent!.actionId, nonce: prepared._meta!["proton-mail/nonce"],
+        actionId: prepared.structuredContent!.actionId,
+        nonce: prepared._meta!["proton-mail/nonce"],
+        ...extra,
       });
     };
     return { call, confirm };
   }
 
-  it("lists folders and labels, moves a thread to a folder and labels a message", async () => {
+  it("lists folders and labels with counts, moves a thread to a folder (with optional mark_read) and labels a message", async () => {
     const account = await fakeAccount();
     await enroll(account);
     const { call, confirm } = await tools();
-    const folders = JSON.parse((await call("list_folders")).content[0]!.text!);
-    expect(folders).toEqual([
-      { id: "folder-faturas", name: "Faturas", path: "Faturas", kind: "folder" },
-      { id: "label-urgente", name: "Urgente", path: "Urgente", kind: "label" },
-    ]);
+    const overview = JSON.parse((await call("list_folders")).content[0]!.text!);
+    expect(overview.system.find((s: { name: string }) => s.name === "inbox")).toEqual({ id: "0", name: "inbox", unread: 5, total: 5 });
+    expect(overview.folders).toEqual([{ id: "folder-faturas", name: "Faturas", path: "Faturas", kind: "folder", unread: 1, total: 3 }]);
+    expect(overview.labels).toEqual([{ id: "label-urgente", name: "Urgente", path: "Urgente", kind: "label", unread: 2, total: 2 }]);
 
-    const moved = await confirm(await call("prepare_move", { thread_ids: [THREAD_ID], target: "folder-faturas" }));
-    expect(moved.content[0]!.text).toBe("1 thread(s) moved to Faturas.");
+    const moved = await confirm(await call("prepare_move", { thread_ids: [THREAD_ID], target: "folder-faturas", mark_read: true }));
+    expect(moved.content[0]!.text).toBe("1 thread(s) moved to Faturas and marked read.");
     expect(account.requests.find((r) => r.path === "/mail/v4/conversations/label")?.body).toEqual({ LabelID: "folder-faturas", IDs: [THREAD_ID] });
+    expect(account.requests.find((r) => r.path === "/mail/v4/conversations/read")?.body).toEqual({ IDs: [THREAD_ID] });
 
     const labelled = await confirm(await call("prepare_label", { message_ids: [MSG_ID], label_id: "label-urgente", action: "add" }));
     expect(labelled.content[0]!.text).toBe("1 message(s) labelled Urgente.");
@@ -358,6 +454,27 @@ describe("folders, labels, stars, threads, forwarding and attachments", () => {
     expect(unknown.isError).toBe(true);
     const both = await call("prepare_mark", { message_ids: [MSG_ID], thread_ids: [THREAD_ID], state: "read" });
     expect(both.isError).toBe(true);
+  });
+
+  it("searches conversations and filters by has_attachments", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const { call } = await tools();
+    const res = JSON.parse((await call("search_mail", { folder: "inbox", group_by: "threads", has_attachments: true })).content[0]!.text!);
+    expect(res.threads).toHaveLength(1);
+    expect(res.threads[0]).toMatchObject({ thread_id: THREAD_ID, messages: 2, unread_count: 1, starred: true, attachments: 1 });
+    expect(account.requests.some((r) => r.path.startsWith("/mail/v4/conversations?") && r.path.includes("Attachments=1"))).toBe(true);
+  });
+
+  it("searches contacts by name or e-mail ordered by recency", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const { call } = await tools();
+    const all = JSON.parse((await call("search_contacts")).content[0]!.text!);
+    expect(all.contacts.map((c: { email: string }) => c.email)).toEqual(["maria@example.com", "friend@proton.me"]);
+    const filtered = JSON.parse((await call("search_contacts", { query: "maria" })).content[0]!.text!);
+    expect(filtered.contacts).toHaveLength(1);
+    expect(filtered.contacts[0].name).toBe("Maria Silva");
   });
 
   it("stars and unstars, and marks a whole thread unread within All Mail", async () => {
@@ -372,19 +489,109 @@ describe("folders, labels, stars, threads, forwarding and attachments", () => {
     expect(account.requests.find((r) => r.path === "/mail/v4/conversations/unread")?.body).toEqual({ LabelID: "5", IDs: [THREAD_ID] });
   });
 
-  it("forwards from the owner's address with the original below and no attachments", async () => {
+  it("replies automatically from the receiving alias and accepts an explicit from alias on new e-mails", async () => {
     const account = await fakeAccount();
     await enroll(account);
     const { call, confirm } = await tools();
-    const prepared = await call("prepare_forward", { message_id: MSG_ID, to: ["friend@proton.me"], note: "Olha isso." });
-    const fields = Object.fromEntries((prepared.structuredContent!.fields as { label: string; value: string }[]).map((f) => [f.label, f.value]));
+
+    const readAlias = JSON.parse((await call("read_mail", { message_id: ALIAS_MSG_ID })).content[0]!.text!);
+    expect(readAlias.delivered_to).toBe("alias@proton.me");
+
+    const reply = await call("prepare_reply", { message_id: ALIAS_MSG_ID, body: "Respondendo pelo alias." });
+    const replyFields = Object.fromEntries((reply.structuredContent!.fields as { label: string; value: string }[]).map((f) => [f.label, f.value]));
+    expect(replyFields.From).toBe("alias@proton.me");
+    expect((await confirm(reply)).content[0]!.text).toBe("Sent to 1 recipient(s).");
+    expect((account.sent.draft as { Message: { AddressID: string; Sender: { Address: string } } }).Message).toMatchObject({
+      AddressID: "addr-0",
+      Sender: { Address: "alias@proton.me" },
+    });
+
+    const badFrom = await call("prepare_send", { to: ["friend@proton.me"], subject: "Oi", body: "Oi", from: "other@example.com" });
+    expect(badFrom.isError).toBe(true);
+  });
+
+  it("forwards with carried attachments by default, and omits them when include_attachments is false", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const { call, confirm } = await tools();
+
+    const withAtt = await call("prepare_forward", { message_id: MSG_ID, to: ["friend@proton.me", "ext@example.com"], note: "Olha isso." });
+    const fields = Object.fromEntries((withAtt.structuredContent!.fields as { label: string; value: string }[]).map((f) => [f.label, f.value]));
     expect(fields.From).toBe(account.email);
+    expect(fields.Attachments).toBe("fatura.pdf (1 KB)");
     expect(fields.Subject).toBe("Fwd: Fatura de novembro");
     expect(fields.Message).toMatch(/^Olha isso\.\n\n------- Forwarded Message -------\nFrom: Loja <loja@example.com>/);
-    expect(fields.Message).toContain("Segue a fatura.");
-    expect((await confirm(prepared)).content[0]!.text).toBe("Sent to 1 recipient(s).");
-    const draft = account.sent.draft as { Message: { Sender: { Address: string } }; ParentID: string; Action: number };
+    expect((await confirm(withAtt)).content[0]!.text).toBe("Sent to 2 recipient(s).");
+
+    const draft = account.sent.draft as { Message: { Sender: { Address: string } }; ParentID: string; Action: number; AttachmentKeyPackets?: Record<string, string> };
     expect(draft).toMatchObject({ ParentID: MSG_ID, Action: 2, Message: { Sender: { Address: account.email } } });
+    expect(Object.keys(draft.AttachmentKeyPackets ?? {})).toEqual([ATT_ID]);
+
+    const [pkg] = account.sent.packages as {
+      Addresses: Record<string, { AttachmentKeyPackets?: Record<string, string> }>;
+      AttachmentKeys?: Record<string, { Key: string; Algorithm: string }>;
+    }[];
+    const copiedId = `copied-${ATT_ID.slice(0, 8)}`;
+    expect(pkg!.Addresses["friend@proton.me"]?.AttachmentKeyPackets?.[copiedId]).toBeTruthy();
+    expect(pkg!.AttachmentKeys?.[copiedId]?.Key).toBeTruthy();
+
+    const noAtt = await call("prepare_forward", { message_id: MSG_ID, to: ["friend@proton.me"], note: "Sem anexo.", include_attachments: false });
+    const noAttFields = Object.fromEntries((noAtt.structuredContent!.fields as { label: string; value: string }[]).map((f) => [f.label, f.value]));
+    expect(noAttFields.Attachments).toContain("not included");
+  });
+
+  it("schedules delivery with send_at and updates or sends an existing draft", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const { call, confirm } = await tools();
+
+    const futureIso = new Date(Date.now() + 3600_000).toISOString();
+    const sched = await call("prepare_send", { to: ["friend@proton.me"], subject: "Amanhã", body: "Agendado.", send_at: futureIso });
+    const schedResult = await confirm(sched);
+    expect(schedResult.content[0]!.text).toContain("Scheduled for ");
+    expect(account.sent.deliveryTime).toBe(Math.floor(Date.parse(futureIso) / 1000));
+
+    // Past send_at is refused.
+    const past = await call("prepare_send", { to: ["friend@proton.me"], subject: "Passado", body: "Não.", send_at: "2020-01-01T00:00:00Z" });
+    expect(past.isError).toBe(true);
+
+    // Update an existing draft.
+    const upd = await call("prepare_update_draft", { message_id: EXISTING_DRAFT_ID, body: "Texto atualizado." });
+    expect((await confirm(upd)).content[0]!.text).toBe("Draft updated in Proton's Drafts folder.");
+    expect(account.requests.some((r) => r.method === "PUT" && r.path === `/mail/v4/messages/${EXISTING_DRAFT_ID}`)).toBe(true);
+
+    // Refuses updating a non-draft.
+    expect((await call("prepare_update_draft", { message_id: MSG_ID, body: "Nope" })).isError).toBe(true);
+
+    // Send an existing draft (with its existing attachment) and allow editing on the card.
+    const sendExisting = await call("prepare_send_draft", { message_id: EXISTING_DRAFT_ID });
+    const sendFields = Object.fromEntries((sendExisting.structuredContent!.fields as { label: string; value: string }[]).map((f) => [f.label, f.value]));
+    expect(sendFields.Attachments).toBe("fatura.pdf (1 KB)");
+    expect((await confirm(sendExisting, { body: "Editado no cartão." })).content[0]!.text).toBe("Sent to 1 recipient(s).");
+    expect(account.sent.sentId).toBe(EXISTING_DRAFT_ID);
+  });
+
+  it("unsubscribes via one-click or mailto after card confirmation, and reports web links safely", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const { call, confirm } = await tools();
+
+    const readOneClick = JSON.parse((await call("read_mail", { message_id: NEWS_ONECLICK_ID })).content[0]!.text!);
+    expect(readOneClick.unsubscribe).toEqual({ method: "one-click" });
+
+    const oneClick = await call("prepare_unsubscribe", { message_id: NEWS_ONECLICK_ID });
+    expect(account.unsubscribed).toEqual([]);
+    expect((await confirm(oneClick)).content[0]!.text).toContain("one-click");
+    expect(account.unsubscribed).toContain(NEWS_ONECLICK_ID);
+
+    const mailto = await call("prepare_unsubscribe", { message_id: NEWS_MAILTO_ID });
+    expect((await confirm(mailto)).content[0]!.text).toContain("leave@mail.example");
+    expect(account.unsubscribed).toContain(NEWS_MAILTO_ID);
+    expect((account.sent.draft as { Message: { AddressID: string } }).Message.AddressID).toBe("addr-0");
+
+    const webOnly = await call("prepare_unsubscribe", { message_id: NEWS_LINK_ID });
+    expect(webOnly.isError).toBe(true);
+    expect(webOnly.content[0]!.text).toContain("https://list.example/unsubscribe?id=123");
   });
 
   it("lists attachments on read_mail and returns a decrypted attachment as a file", async () => {
@@ -521,15 +728,28 @@ describe("the confirmation card's choices", () => {
     expect(lookups.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /mail/v4/messages"]);
   });
 
-  it("runs only on the items the owner kept ticked, and never on one the card did not list", async () => {
+  it("runs only on the items the owner kept ticked, including combined move + mark_read", async () => {
     const { account, call, keys } = await setUp();
-    const prepared = await call("prepare_move", { message_ids: [MSG_ID, SECOND], target: "archive" });
+    const prepared = await call("prepare_move", { message_ids: [MSG_ID, SECOND], target: "archive", mark_read: true });
     const outsider = await call("confirm_move", { ...keys(prepared), ids: [SECOND, THREAD_ID] });
     expect(outsider.isError).toBe(true);
     expect(account.requests.some((r) => r.path === "/mail/v4/messages/label")).toBe(false);
     const done = await call("confirm_move", { ...keys(prepared), ids: [SECOND] });
-    expect(done.content[0]!.text).toBe("1 message(s) moved to Archive.");
+    expect(done.content[0]!.text).toBe("1 message(s) moved to Archive and marked read.");
     expect(account.requests.find((r) => r.path === "/mail/v4/messages/label")?.body).toEqual({ LabelID: "6", IDs: [SECOND] });
+    expect(account.requests.find((r) => r.path === "/mail/v4/messages/read")?.body).toEqual({ IDs: [SECOND] });
+  });
+
+  it("lets the owner edit subject/body on a send card or save it as a draft instead of sending", async () => {
+    const { account, call, keys } = await setUp();
+    const prepared = await call("prepare_send", { to: ["friend@proton.me"], subject: "Rascunho", body: "Antes" });
+    expect(prepared.structuredContent?.editable).toBe(true);
+    expect(prepared.structuredContent?.canSaveDraft).toBe(true);
+
+    const saved = await call("confirm_send", { ...keys(prepared), subject: "Novo assunto", body: "Depois", save_as_draft: true });
+    expect(saved.content[0]!.text).toBe("Draft saved in Proton's Drafts folder.");
+    expect(account.sent.packages).toBeUndefined();
+    expect((account.sent.draft as { Message: { Subject: string } }).Message.Subject).toBe("Novo assunto");
   });
 
   it("does nothing once cancelled, and says so when the card loads again", async () => {

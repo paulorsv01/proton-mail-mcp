@@ -1,23 +1,26 @@
 # proton-mail-mcp
 
-A personal remote MCP server for Proton Mail. It runs on Cloudflare Workers Free and serves as a connector for claude.ai and ChatGPT.
+A personal remote MCP server for Proton Mail. It runs on Cloudflare Workers Free and serves as a connector for claude.ai, ChatGPT, and local MCP clients (Claude Code, Codex CLI).
 
 ## How it works
 
-- **Connect:** claude.ai or ChatGPT opens `/authorize`, and you paste the **owner token**. The Worker keeps only its SHA-256 (secret `OWNER_TOKEN_SHA256`). Only redirects to `claude.ai` and `chatgpt.com` receive a token.
+- **Connect:** claude.ai, ChatGPT, or a local CLI (`localhost` / `127.0.0.1` callback) opens `/authorize`, and you paste the **owner token**. The Worker keeps only its SHA-256 (secret `OWNER_TOKEN_SHA256`). Only redirects to `claude.ai`, `chatgpt.com`, or loopback hosts receive a token.
 - **Sign in to Proton:** `/admin` exists only while the secret `ENROLL_OPEN=1` is set; otherwise it answers 404. It asks for the token and shows a QR code for the Proton app (**Settings → Sign in on another device**). The Worker accepts only the `OWNER_EMAIL` account. Delete `ENROLL_OPEN` after signing in.
 - **Session:** the `Mailbox` Durable Object holds the Proton session and the key password, encrypted with the key Proton keeps for that session (local key, as in proton-cli). Revoking the session in Proton makes what is stored useless.
 - **Watcher:** while a session exists, an alarm in `Mailbox` reads Proton's event stream every minute (`/core/v4/events`) and notes the IDs of messages that arrive in the Inbox, kept 7 days. It stores no senders or subjects: `whats_new` asks Proton for them when called. It stops by itself when the session ends; a failed check retries in 5 minutes.
 - **Reads, no approval:**
   - `whats_new`: what arrived since a cursor, or what is still unread from the last 7 days, with the watcher's state
-  - `search_mail` (system folders, or your own through `folder_id`)
-  - `read_mail` (with the attachment list) and `read_thread`
+  - `search_mail`: messages or conversation threads (`group_by: "threads"`), system folders or custom `folder_id`, with `has_attachments` filter, `starred`, `labels`, and distinct `reply_to`
+  - `read_mail` (with receiving alias `delivered_to`, `unsubscribe` info, and `attachment_list`) and `read_thread`
   - `get_attachment`: image, text or file (PDF), up to 8 MB
-  - `list_folders`: your folders and labels
+  - `list_folders`: system folders, custom folders, and labels with unread and total counts
+  - `search_contacts`: contacts by name or e-mail, ordered by recency
   - `whoami`: checks the session and keys live
 - **Changes, only with a click:**
-  - `prepare_send`, `prepare_reply`, `prepare_forward`, `prepare_draft`, `prepare_move`, `prepare_mark` (read, unread, star) and `prepare_label` change nothing in Proton; they show a card in the chat. Moves, marks and labels apply to messages or whole threads. Everything is sent from `OWNER_EMAIL`.
-  - The card's **Confirm** button calls `confirm_*` with a single-use code. An action never runs twice. The owner can untick items of a move, mark or label (the server runs only on a subset of what it listed), or click **Cancel**. A corrected `prepare_*` call with `replaces` retires the old card. When the card loads again later, `action_status` shows what happened.
+  - `prepare_send`, `prepare_reply`, `prepare_forward` (carries original attachments by default), `prepare_draft`, `prepare_update_draft`, `prepare_send_draft`, `prepare_move` (with optional `mark_read: true`), `prepare_mark` (read, unread, star), `prepare_label`, and `prepare_unsubscribe` change nothing in Proton; they show a card in the chat.
+  - Sends, replies, forwards, and existing drafts support optional `send_at` scheduling (`DeliveryTime`) and `from` alias selection (replies and forwards default to the receiving alias).
+  - The card's **Confirm** button calls `confirm_*` with a single-use code. An action never runs twice. On send/draft cards you can edit subject/body inline or click **Save draft** instead of sending; on moves/marks/labels you can untick items or click **Cancel**. A corrected `prepare_*` call with `replaces` retires the old card. When the card loads again later, `action_status` shows what happened.
+  - For CLI clients without confirmation cards (Claude Code, Codex CLI), every `prepare_*` call returns a `/confirm/<actionId>` link on the Worker, protected by the owner token (`HttpOnly; SameSite=Strict` session cookie + CSRF token), so you can review, edit, and confirm in a browser.
   - The card uses the host's colors and fonts (Claude passes them), so it follows light and dark mode.
 - **Sending:** plain text, to Proton addresses (end-to-end encrypted) and simple external addresses.
   - Refused when the contact has its own settings, the recipient publishes a PGP key, or the account signs external messages.

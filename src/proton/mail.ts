@@ -2,6 +2,7 @@ import { Parser } from "htmlparser2";
 import {
   createMessage,
   decrypt,
+  decryptSessionKeys,
   encrypt,
   encryptSessionKey,
   generateSessionKey,
@@ -9,6 +10,7 @@ import {
   readKey,
   readMessage,
   type PublicKey,
+  type SessionKey,
 } from "openpgp";
 import { call, download, id as protonId, ProtonError, type Tokens } from "./api";
 import type { AddressRing, Unlocked } from "./keys";
@@ -28,10 +30,37 @@ export const FOLDERS = {
 } as const;
 export type Folder = keyof typeof FOLDERS;
 
+const FOLDER_BY_ID: Record<string, string> = {
+  "0": "inbox",
+  "1": "drafts",
+  "2": "sent",
+  "3": "trash",
+  "4": "spam",
+  "6": "archive",
+  "7": "sent",
+  "8": "drafts",
+  "10": "starred",
+};
+
 export const MOVE_TARGETS = { inbox: "0", archive: "6", spam: "4", trash: "3" } as const;
 export type MoveTarget = keyof typeof MOVE_TARGETS;
 
 type Correspondent = { Name?: string | null; Address: string };
+
+type RawUnsubscribeMethods = {
+  OneClick?: string;
+  HttpClient?: string;
+  Mailto?: { ToList?: string[]; Subject?: string; Body?: string };
+};
+
+type RawAttachment = {
+  ID: string;
+  Name: string;
+  MIMEType: string;
+  Size: number;
+  KeyPackets?: string;
+  ContentID?: string;
+};
 
 type ApiMessage = {
   ID: string;
@@ -47,12 +76,30 @@ type ApiMessage = {
   Unread: number;
   NumAttachments: number;
   LabelIDs?: string[];
+  Flags?: number;
   Body?: string;
   MIMEType?: string;
-  Attachments?: { ID: string; Name: string; MIMEType: string; Size: number; KeyPackets?: string }[];
+  Attachments?: RawAttachment[];
+  UnsubscribeMethods?: RawUnsubscribeMethods;
+  ParsedHeaders?: Record<string, string | string[] | undefined>;
+};
+
+type ApiConversation = {
+  ID: string;
+  Subject: string;
+  NumMessages: number;
+  NumUnread: number;
+  NumAttachments: number;
+  Time?: number;
+  ContextTime?: number;
+  Senders?: Correspondent[];
+  Recipients?: Correspondent[];
+  Labels?: { ID: string }[];
 };
 
 const MAX_TEXT = 20_000;
+const STARRED = "10";
+const ALL_MAIL = "5";
 
 // Newsletters pad their preview text with invisible characters; they cost
 // tokens and carry nothing. Blank lines are collapsed for the same reason.
@@ -71,16 +118,40 @@ export const clean = (value: string) =>
 
 const person = (c: Correspondent) => (c.Name && c.Name !== c.Address ? `${c.Name} <${c.Address}>` : c.Address);
 
-function summary(m: ApiMessage) {
+function readableLabels(ids?: string[]): string[] {
+  if (!ids?.length) return [];
+  const out = new Set<string>();
+  for (const raw of ids) {
+    if (raw === ALL_MAIL) continue;
+    out.add(FOLDER_BY_ID[raw] ?? raw);
+  }
+  return [...out];
+}
+
+function distinctReplyTo(m: ApiMessage): string[] | undefined {
+  if (!m.ReplyTos?.length) return undefined;
+  const sender = m.Sender.Address.toLowerCase();
+  const list = m.ReplyTos.filter((c) => c.Address && c.Address.toLowerCase() !== sender).map(person);
+  return list.length > 0 ? list : undefined;
+}
+
+function summary(m: ApiMessage, keys?: Unlocked) {
+  const labels = readableLabels(m.LabelIDs);
+  const replyTo = distinctReplyTo(m);
+  const deliveredTo = keys?.addresses.get(m.AddressID)?.address.Email;
   return {
     message_id: m.ID,
     thread_id: m.ConversationID,
     subject: clean(m.Subject),
     from: person(m.Sender),
+    ...(replyTo ? { reply_to: replyTo } : {}),
     to: m.ToList.map(person),
     cc: m.CCList.map(person),
+    ...(deliveredTo ? { delivered_to: deliveredTo } : {}),
     date: new Date(m.Time * 1000).toISOString(),
     unread: m.Unread === 1,
+    starred: m.LabelIDs?.includes(STARRED) ?? false,
+    ...(labels.length ? { labels } : {}),
     attachments: m.NumAttachments,
     ...(m.Attachments?.length
       ? { attachment_list: m.Attachments.map((a) => ({ id: a.ID, name: clean(a.Name), type: a.MIMEType, kb: Math.ceil(a.Size / 1024) })) }
@@ -98,14 +169,17 @@ export type SearchInput = {
   after?: string;
   before?: string;
   unread?: boolean;
+  hasAttachments?: boolean;
+  groupBy?: "messages" | "threads";
   page: number;
   pageSize: number;
 };
 
 const day = (value: string) => Math.floor(Date.parse(`${value}T00:00:00Z`) / 1000);
 
-// listQuery in messages.go: the folder, optional filters, inclusive UTC days.
+// listQuery in messages.go / conversations.go: the folder, optional filters, inclusive UTC days.
 export async function search(tokens: Tokens, input: SearchInput) {
+  const threads = input.groupBy === "threads";
   const q = new URLSearchParams({
     LabelID: input.labelId ?? FOLDERS[input.folder],
     Sort: "Time",
@@ -115,14 +189,45 @@ export async function search(tokens: Tokens, input: SearchInput) {
   });
   if (input.keyword) q.set("Keyword", input.keyword);
   if (input.from) q.set("From", input.from);
-  if (input.to) q.set("To", input.to);
+  if (input.to) q.set(threads ? "Recipients" : "To", input.to);
   if (input.subject) q.set("Subject", input.subject);
   if (input.after) q.set("Begin", String(day(input.after)));
   if (input.before) q.set("End", String(day(input.before) + 86_399));
   if (input.unread !== undefined) q.set("Unread", input.unread ? "1" : "0");
+  if (input.hasAttachments) q.set("Attachments", "1");
+
+  if (threads) {
+    const r = await call<{ Total: number; Conversations: ApiConversation[] }>(tokens, "GET", "/mail/v4/conversations", { query: q });
+    const hasMore = (input.page + 1) * input.pageSize < r.Total;
+    return {
+      total: r.Total,
+      page: input.page,
+      has_more: hasMore,
+      next_page: hasMore ? input.page + 1 : null,
+      threads: r.Conversations.map((c) => {
+        const labelIds = (c.Labels ?? []).map((l) => l.ID);
+        const labels = readableLabels(labelIds);
+        const ts = c.ContextTime ?? c.Time ?? 0;
+        return {
+          thread_id: c.ID,
+          subject: clean(c.Subject),
+          senders: (c.Senders ?? []).map(person),
+          recipients: (c.Recipients ?? []).map(person),
+          date: ts ? new Date(ts * 1000).toISOString() : "",
+          messages: c.NumMessages,
+          unread_count: c.NumUnread,
+          unread: c.NumUnread > 0,
+          starred: labelIds.includes(STARRED),
+          ...(labels.length ? { labels } : {}),
+          attachments: c.NumAttachments,
+        };
+      }),
+    };
+  }
+
   const r = await call<{ Total: number; Messages: ApiMessage[] }>(tokens, "GET", "/mail/v4/messages", { query: q });
   const hasMore = (input.page + 1) * input.pageSize < r.Total;
-  return { total: r.Total, page: input.page, has_more: hasMore, next_page: hasMore ? input.page + 1 : null, messages: r.Messages.map(summary) };
+  return { total: r.Total, page: input.page, has_more: hasMore, next_page: hasMore ? input.page + 1 : null, messages: r.Messages.map((m) => summary(m)) };
 }
 
 // The current metadata of up to 100 messages by ID, the way go-proton-api's
@@ -280,10 +385,40 @@ function truncate(text: string, max: number) {
   return { text: value.slice(0, max), truncated: value.length > max };
 }
 
+// Unsubscribe detection following proton-cli mailinglists.go offerFrom.
+export type UnsubscribeInfo =
+  | { method: "one-click" }
+  | { method: "email"; to: string[]; subject: string; body: string }
+  | { method: "link"; link: string };
+
+export function unsubscribeFrom(m: ApiMessage): UnsubscribeInfo | undefined {
+  const u = m.UnsubscribeMethods;
+  if (u?.OneClick) return { method: "one-click" };
+  if (u?.Mailto?.ToList?.length) {
+    return {
+      method: "email",
+      to: u.Mailto.ToList,
+      subject: u.Mailto.Subject || "Unsubscribe",
+      body: u.Mailto.Body || "Please, unsubscribe me",
+    };
+  }
+  if (u?.HttpClient) return { method: "link", link: u.HttpClient };
+  const post = typeof m.ParsedHeaders?.["List-Unsubscribe-Post"] === "string" ? m.ParsedHeaders["List-Unsubscribe-Post"] : "";
+  const list = typeof m.ParsedHeaders?.["List-Unsubscribe"] === "string" ? m.ParsedHeaders["List-Unsubscribe"] : "";
+  if (post.includes("One-Click") && list.includes("http")) return { method: "one-click" };
+  return undefined;
+}
+
 export async function read(tokens: Tokens, keys: Unlocked, id: string, maxChars = MAX_TEXT) {
   const m = await getMessage(tokens, id);
   const body = truncate(await decryptBody(m, keys), maxChars);
-  return { ...summary(m), body: body.text, body_truncated: body.truncated };
+  const unsub = unsubscribeFrom(m);
+  return {
+    ...summary(m, keys),
+    ...(unsub ? { unsubscribe: unsub.method === "link" ? { method: "link", link: unsub.link } : { method: unsub.method } } : {}),
+    body: body.text,
+    body_truncated: body.truncated,
+  };
 }
 
 // conversations.go: the thread's metadata, then the newest bodies one by one,
@@ -299,7 +434,7 @@ export async function readThread(tokens: Tokens, keys: Unlocked, id: string, max
   for (const meta of newest) {
     const full = await getMessage(tokens, meta.ID);
     const body = truncate(await decryptBody(full, keys), 4_000);
-    messages.push({ ...summary(full), body: body.text, body_truncated: body.truncated });
+    messages.push({ ...summary(full, keys), body: body.text, body_truncated: body.truncated });
   }
   return {
     thread_id: id,
@@ -318,13 +453,10 @@ async function batch(tokens: Tokens, path: string, ids: string[], fields: Record
   return { changed: ids.length - refused.length, refused };
 }
 
-
 // mutations.go: the same primitives for messages and for whole threads
 // (conversations). Moving is applying a folder; starring is the label 10.
 // Marking a thread unread applies within All Mail (scopeOf("")).
 export type Scope = "messages" | "conversations";
-const STARRED = "10";
-const ALL_MAIL = "5";
 
 export type Mutation =
   | { op: "label"; labelId: string }
@@ -364,13 +496,116 @@ export async function listLabels(tokens: Tokens): Promise<Label[]> {
     })).Labels.sort((a, b) => a.Order - b.Order).map((l) => ({
       id: l.ID, name: clean(l.Name), path: clean(l.Path ?? l.Name), kind: type === 3 ? ("folder" as const) : ("label" as const),
     }));
-  return [...(await get(3)), ...(await get(1))];
+  const [folders, labels] = await Promise.all([get(3), get(1)]);
+  return [...folders, ...labels];
 }
 
-// ---- Composing and sending ----
+// counts.go: message counts per system folder, custom folder and label.
+export async function listFoldersWithCounts(tokens: Tokens) {
+  const [custom, countsRes] = await Promise.all([
+    listLabels(tokens),
+    call<{ Counts?: { LabelID: string; Total: number; Unread: number }[] }>(tokens, "GET", "/mail/v4/messages/count", {
+      query: new URLSearchParams({ OnlyInInboxForCategories: "1" }),
+    }),
+  ]);
+  const byId = new Map((countsRes.Counts ?? []).map((c) => [c.LabelID, { unread: c.Unread, total: c.Total }]));
+  const countOf = (id: string) => byId.get(id) ?? { unread: 0, total: 0 };
+  const system = (Object.entries(FOLDERS) as [Folder, string][]).map(([name, id]) => ({
+    id, name, ...countOf(id),
+  }));
+  const folders = custom.filter((l) => l.kind === "folder").map((l) => ({ ...l, ...countOf(l.id) }));
+  const labels = custom.filter((l) => l.kind === "label").map((l) => ({ ...l, ...countOf(l.id) }));
+  return { system, folders, labels };
+}
+
+// Contacts: /contacts/v4/contacts/emails holds unencrypted display names and
+// addresses, ordered by recency when filtered.
+type ApiContactEmail = { ID: string; Email: string; Name?: string; LastUsedTime?: number };
+
+export async function searchContacts(tokens: Tokens, input: { query?: string; limit: number }) {
+  const all: ApiContactEmail[] = [];
+  const pageSize = 1000;
+  for (let page = 0; page < 3; page++) {
+    const r = await call<{ Total?: number; ContactEmails?: ApiContactEmail[] }>(tokens, "GET", "/contacts/v4/contacts/emails", {
+      query: new URLSearchParams({ Page: String(page), PageSize: String(pageSize) }),
+    });
+    const items = r.ContactEmails ?? [];
+    all.push(...items);
+    if (items.length < pageSize || (r.Total !== undefined && all.length >= r.Total)) break;
+  }
+  const needle = input.query?.trim().toLowerCase();
+  const matched = needle
+    ? all.filter((c) => (c.Name ?? "").toLowerCase().includes(needle) || c.Email.toLowerCase().includes(needle))
+    : all;
+  matched.sort((a, b) => (b.LastUsedTime ?? 0) - (a.LastUsedTime ?? 0) || (a.Name || a.Email).localeCompare(b.Name || b.Email));
+  return {
+    total_matched: matched.length,
+    contacts: matched.slice(0, input.limit).map((c) => ({
+      name: clean(c.Name ?? ""),
+      email: c.Email,
+      ...(c.LastUsedTime ? { last_used: new Date(c.LastUsedTime * 1000).toISOString() } : {}),
+    })),
+  };
+}
+
+// ---- Unsubscribe ----
+
+export type UnsubscribeTarget = {
+  messageId: string;
+  from: string;
+  subject: string;
+  addressId: string;
+  fromEmail: string;
+  method: "one-click" | "email";
+  mailto?: { to: string[]; subject: string; body: string };
+};
+
+export async function inspectUnsubscribe(tokens: Tokens, keys: Unlocked, owner: string, messageId: string): Promise<UnsubscribeTarget> {
+  const m = await getMessage(tokens, messageId);
+  const info = unsubscribeFrom(m);
+  if (!info) throw new Error("This message has no unsubscribe header.");
+  if (info.method === "link") {
+    throw new Error(`This sender only offers a web unsubscribe page. Open this link in your browser: ${info.link}`);
+  }
+  const ring = resolveSendingAddress(keys, owner, { parentAddressId: m.AddressID });
+  return {
+    messageId: m.ID,
+    from: person(m.Sender),
+    subject: clean(m.Subject),
+    addressId: ring.address.ID,
+    fromEmail: ring.address.Email,
+    method: info.method,
+    ...(info.method === "email" ? { mailto: { to: info.to, subject: info.subject, body: info.body } } : {}),
+  };
+}
+
+export async function executeUnsubscribe(tokens: Tokens, keys: Unlocked, target: UnsubscribeTarget): Promise<string> {
+  if (target.method === "one-click") {
+    await call(tokens, "POST", `/mail/v4/messages/${protonId(target.messageId)}/unsubscribe`);
+    return `Unsubscribed from ${target.from} via Proton one-click.`;
+  }
+  if (!target.mailto?.to.length) throw new Error("Missing unsubscribe address.");
+  const draft: Draft = {
+    addressId: target.addressId,
+    fromEmail: target.fromEmail,
+    to: normalizeAddresses(target.mailto.to),
+    cc: [],
+    bcc: [],
+    subject: target.mailto.subject,
+    body: target.mailto.body,
+  };
+  await send(tokens, keys, draft, async () => undefined);
+  await call(tokens, "PUT", "/mail/v4/messages/mark/unsubscribed", { body: { IDs: [target.messageId] } });
+  return `Sent unsubscribe e-mail to ${target.mailto.to.join(", ")} and marked ${target.from} as unsubscribed.`;
+}
+
+// ---- Composing, drafts and sending ----
+
+export type CarriedAttachment = { id: string; name: string; keyPackets: string; kb: number };
 
 export type Draft = {
   addressId: string;
+  fromEmail?: string;
   to: string[];
   cc: string[];
   bcc: string[];
@@ -378,6 +613,12 @@ export type Draft = {
   body: string;
   parentId?: string;
   action?: 0 | 1 | 2;
+  parentAddressId?: string;
+  carry?: CarriedAttachment[];
+  existingDraftId?: string;
+  existingAttachments?: { id: string; name: string; kb: number }[];
+  sendAt?: number;
+  flags?: number;
 };
 
 const EMAIL = /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/;
@@ -396,14 +637,38 @@ export function normalizeAddresses(list: string[]): string[] {
   return out;
 }
 
-// Everything this server sends goes out from the owner's address, whichever
-// address received the original.
-export function sendingAddress(keys: Unlocked, owner: string): AddressRing {
-  const ring = [...keys.addresses.values()].find((r) => r.address.Email.toLowerCase() === owner.toLowerCase());
-  if (!ring?.write || ring.address.Status !== 1 || ring.address.Send !== 1) {
+const canSendRing = (ring?: AddressRing): ring is AddressRing & { write: PrivateKey } =>
+  Boolean(ring?.write && ring.address.Status === 1 && ring.address.Send === 1);
+
+// Resolves the sending address: explicit `from` alias if given, else the
+// receiving alias on replies/forwards when it can send, else the owner address.
+export function resolveSendingAddress(
+  keys: Unlocked,
+  owner: string,
+  opts: { from?: string; parentAddressId?: string } = {},
+): AddressRing & { write: PrivateKey } {
+  if (opts.from) {
+    const wanted = opts.from.trim().toLowerCase();
+    const match = [...keys.addresses.values()].find((r) => r.address.Email.toLowerCase() === wanted);
+    if (!canSendRing(match)) {
+      const available = [...keys.addresses.values()].filter(canSendRing).map((r) => r.address.Email);
+      throw new Error(`The address ${opts.from} cannot send from this account. Available: ${available.join(", ") || "none"}.`);
+    }
+    return match;
+  }
+  if (opts.parentAddressId) {
+    const parentRing = keys.addresses.get(opts.parentAddressId);
+    if (canSendRing(parentRing)) return parentRing;
+  }
+  const ownerRing = [...keys.addresses.values()].find((r) => r.address.Email.toLowerCase() === owner.toLowerCase());
+  if (!canSendRing(ownerRing)) {
     throw new Error(`The address ${owner} cannot send, or its key did not unlock.`);
   }
-  return ring;
+  return ownerRing;
+}
+
+export function sendingAddress(keys: Unlocked, owner: string): AddressRing {
+  return resolveSendingAddress(keys, owner);
 }
 
 function quote(m: ApiMessage, text: string) {
@@ -415,7 +680,15 @@ function quote(m: ApiMessage, text: string) {
 // The reply's recipients are computed here, from the parent, not taken from
 // the model: Reply-To if set, else the sender; reply-all adds To and Cc,
 // minus the owner's own addresses.
-export async function replyDraft(tokens: Tokens, keys: Unlocked, owner: string, parentId: string, text: string, all: boolean): Promise<Draft> {
+export async function replyDraft(
+  tokens: Tokens,
+  keys: Unlocked,
+  owner: string,
+  parentId: string,
+  text: string,
+  all: boolean,
+  opts: { from?: string; sendAt?: number } = {},
+): Promise<Draft> {
   const parent = await getMessage(tokens, parentId);
   const own = new Set([...keys.addresses.values()].map((r) => r.address.Email.toLowerCase()));
   const primary = parent.ReplyTos && parent.ReplyTos.length > 0 ? parent.ReplyTos : [parent.Sender];
@@ -425,10 +698,11 @@ export async function replyDraft(tokens: Tokens, keys: Unlocked, owner: string, 
   if (to.length === 0) to = fromParent(parent.ToList);
   to = normalizeAddresses(to);
   cc = normalizeAddresses(cc).filter((a) => !to.some((t) => t.toLowerCase() === a.toLowerCase()));
-  const ring = sendingAddress(keys, owner);
+  const ring = resolveSendingAddress(keys, owner, { from: opts.from, parentAddressId: parent.AddressID });
   const subject = /^re:/i.test(parent.Subject) ? parent.Subject : `Re: ${parent.Subject}`;
   return {
     addressId: ring.address.ID,
+    fromEmail: ring.address.Email,
     to,
     cc,
     bcc: [],
@@ -436,18 +710,23 @@ export async function replyDraft(tokens: Tokens, keys: Unlocked, owner: string, 
     body: text + quote(parent, await decryptBody(parent, keys)),
     parentId,
     action: all ? 1 : 0,
+    ...(opts.sendAt ? { sendAt: opts.sendAt } : {}),
   };
 }
 
 // Forwarding (compose.go ActionForward = 2, quote.go forwardedMessageMarker):
-// the owner's note, then the original's headers and text. The original's
-// attachments are not carried over.
+// the owner's note, then the original's headers and text. When
+// includeAttachments is true, the parent's attachments are carried server-side
+// by re-wrapping their session keys without downloading the file bytes.
 export async function forwardDraft(
-  tokens: Tokens, keys: Unlocked, owner: string, parentId: string,
-  input: { to: string[]; cc: string[]; text: string },
+  tokens: Tokens,
+  keys: Unlocked,
+  owner: string,
+  parentId: string,
+  input: { to: string[]; cc: string[]; text: string; from?: string; includeAttachments?: boolean; sendAt?: number },
 ): Promise<Draft> {
   const parent = await getMessage(tokens, parentId);
-  const ring = sendingAddress(keys, owner);
+  const ring = resolveSendingAddress(keys, owner, { from: input.from, parentAddressId: parent.AddressID });
   const when = new Date(parent.Time * 1000).toISOString().slice(0, 16).replace("T", " ");
   const header = [
     "------- Forwarded Message -------",
@@ -459,8 +738,14 @@ export async function forwardDraft(
   ].join("\n");
   const original = clean(await decryptBody(parent, keys)).slice(0, MAX_TEXT);
   const subject = /^(fwd?|enc):/i.test(parent.Subject) ? parent.Subject : `Fwd: ${parent.Subject}`;
+  const carry: CarriedAttachment[] = input.includeAttachments
+    ? (parent.Attachments ?? [])
+        .filter((a): a is RawAttachment & { KeyPackets: string } => Boolean(a.KeyPackets))
+        .map((a) => ({ id: a.ID, name: clean(a.Name), keyPackets: a.KeyPackets, kb: Math.ceil(a.Size / 1024) }))
+    : [];
   return {
     addressId: ring.address.ID,
+    fromEmail: ring.address.Email,
     to: normalizeAddresses(input.to),
     cc: normalizeAddresses(input.cc),
     bcc: [],
@@ -468,6 +753,30 @@ export async function forwardDraft(
     body: `${input.text ? `${input.text}\n\n` : ""}${header}\n\n${original}`,
     parentId,
     action: 2,
+    ...(carry.length ? { parentAddressId: parent.AddressID, carry } : {}),
+    ...(input.sendAt ? { sendAt: input.sendAt } : {}),
+  };
+}
+
+// Loads a stored draft for editing or sending, checking it is actually in Drafts.
+export async function loadExistingDraft(tokens: Tokens, keys: Unlocked, owner: string, draftId: string): Promise<Draft> {
+  const m = await getMessage(tokens, draftId);
+  const isDraft = m.LabelIDs?.includes(FOLDERS.drafts) || m.LabelIDs?.includes("1");
+  if (!isDraft) throw new Error("This message is not a draft.");
+  const ring = resolveSendingAddress(keys, owner, { parentAddressId: m.AddressID });
+  const body = await decryptBody(m, keys);
+  const existingAttachments = (m.Attachments ?? []).map((a) => ({ id: a.ID, name: clean(a.Name), kb: Math.ceil(a.Size / 1024) }));
+  return {
+    addressId: ring.address.ID,
+    fromEmail: ring.address.Email,
+    to: m.ToList.map((c) => c.Address),
+    cc: m.CCList.map((c) => c.Address),
+    bcc: (m.BCCList ?? []).map((c) => c.Address),
+    subject: clean(m.Subject),
+    body,
+    existingDraftId: m.ID,
+    ...(existingAttachments.length ? { existingAttachments } : {}),
+    flags: m.Flags ?? 0,
   };
 }
 
@@ -488,6 +797,14 @@ export async function attachment(tokens: Tokens, keys: Unlocked, messageId: stri
     format: "binary",
   });
   return { name: clean(meta.Name), mimeType: meta.MIMEType || "application/octet-stream", bytes: plain as Uint8Array };
+}
+
+async function unwrapSessionKey(keyPacketsBase64: string, decryptionKeys: PrivateKey[]): Promise<SessionKey> {
+  const message = await readMessage({ binaryMessage: fromBase64(keyPacketsBase64) });
+  const keys = await decryptSessionKeys({ message, decryptionKeys });
+  const first = keys[0];
+  if (!first?.algorithm) throw new Error("Could not unwrap attachment session key.");
+  return { data: first.data, algorithm: first.algorithm };
 }
 
 const PKG_INTERNAL = 1;
@@ -533,7 +850,7 @@ async function encryptToSelf(text: string, key: PrivateKey): Promise<string> {
   return encrypt({ message: await createMessage({ text }), encryptionKeys: key.toPublic(), signingKeys: key, format: "armored" }) as Promise<string>;
 }
 
-export type SendResult = { draftId: string; recipients: number };
+export type SendResult = { draftId: string; recipients: number; scheduledAt?: string };
 
 // Each recipient costs two lookups; the plan allows 50 subrequests per call.
 export const MAX_RECIPIENTS = 15;
@@ -544,32 +861,80 @@ function writeRing(keys: Unlocked, draft: Draft): AddressRing & { write: Private
   return ring as AddressRing & { write: PrivateKey };
 }
 
-// drafts.go DraftCreate: the body encrypted to the sender's own key.
-export async function saveDraft(tokens: Tokens, keys: Unlocked, draft: Draft): Promise<string> {
-  const ring = writeRing(keys, draft);
+async function draftMessagePayload(ring: AddressRing & { write: PrivateKey }, draft: Draft) {
   const list = (emails: string[]) => emails.map((Address) => ({ Address, Name: Address }));
   const name = ring.address.DisplayName || ring.address.Email;
-  const created = await call<{ Message: { ID: string } }>(tokens, "POST", "/mail/v4/messages", {
-    body: {
-      Message: {
-        ToList: list(draft.to),
-        CCList: list(draft.cc),
-        BCCList: list(draft.bcc),
-        Subject: draft.subject,
-        Sender: { Address: ring.address.Email, Name: name },
-        Body: await encryptToSelf(draft.body, ring.write),
-        MIMEType: "text/plain",
-        AddressID: ring.address.ID,
-        Flags: 0,
-      },
-      ...(draft.parentId ? { ParentID: draft.parentId, Action: draft.action ?? 0 } : {}),
-    },
-  });
-  return created.Message.ID;
+  return {
+    ToList: list(draft.to),
+    CCList: list(draft.cc),
+    BCCList: list(draft.bcc),
+    Subject: draft.subject,
+    Sender: { Address: ring.address.Email, Name: name },
+    Body: await encryptToSelf(draft.body, ring.write),
+    MIMEType: "text/plain",
+    AddressID: ring.address.ID,
+    Flags: draft.flags ?? 0,
+  };
 }
 
-export async function send(tokens: Tokens, keys: Unlocked, draft: Draft, onDraftCreated: (id: string) => Promise<void>): Promise<SendResult> {
-  const writeKey = writeRing(keys, draft).write;
+// drafts.go rekeyCarried: re-wraps carried attachment session keys from the
+// parent's address key to the new sender's key so Proton copies them server-side.
+async function rekeyCarried(keys: Unlocked, ring: AddressRing & { write: PrivateKey }, draft: Draft): Promise<Record<string, string> | undefined> {
+  if (!draft.carry?.length) return undefined;
+  const parentRing = draft.parentAddressId ? (keys.addresses.get(draft.parentAddressId) ?? ring) : ring;
+  const packets: Record<string, string> = {};
+  for (const att of draft.carry) {
+    const sk = await unwrapSessionKey(att.keyPackets, parentRing.read);
+    const wrapped = (await encryptSessionKey({ ...sk, encryptionKeys: ring.write.toPublic(), format: "binary" })) as Uint8Array;
+    packets[att.id] = toBase64(wrapped);
+  }
+  return packets;
+}
+
+// drafts.go DraftCreate: the body encrypted to the sender's own key, plus
+// optional carried attachment key packets on a forward.
+export async function saveDraft(tokens: Tokens, keys: Unlocked, draft: Draft): Promise<{ id: string; attachments: RawAttachment[] }> {
+  const ring = writeRing(keys, draft);
+  const packets = await rekeyCarried(keys, ring, draft);
+  const created = await call<{ Message: { ID: string; Attachments?: RawAttachment[] } }>(tokens, "POST", "/mail/v4/messages", {
+    body: {
+      Message: await draftMessagePayload(ring, draft),
+      ...(draft.parentId ? { ParentID: draft.parentId, Action: draft.action ?? 0 } : {}),
+      ...(packets ? { AttachmentKeyPackets: packets } : {}),
+    },
+  });
+  return { id: created.Message.ID, attachments: created.Message.Attachments ?? [] };
+}
+
+// drafts.go DraftUpdate: rewrites an existing draft's metadata and body;
+// attachments already on the draft remain untouched.
+export async function updateDraft(tokens: Tokens, keys: Unlocked, draftId: string, draft: Draft): Promise<void> {
+  const ring = writeRing(keys, draft);
+  await call(tokens, "PUT", `/mail/v4/messages/${protonId(draftId)}`, {
+    body: { Message: await draftMessagePayload(ring, draft) },
+  });
+}
+
+type DraftAttachmentKey = { id: string; sessionKey: SessionKey };
+
+async function unwrapDraftAttachments(attachments: RawAttachment[], readKeys: PrivateKey[]): Promise<DraftAttachmentKey[]> {
+  const out: DraftAttachmentKey[] = [];
+  for (const a of attachments) {
+    if (!a.KeyPackets) throw new Error(`Attachment ${a.Name} has no key packets and cannot be sent.`);
+    out.push({ id: a.ID, sessionKey: await unwrapSessionKey(a.KeyPackets, readKeys) });
+  }
+  return out;
+}
+
+export async function send(
+  tokens: Tokens,
+  keys: Unlocked,
+  draft: Draft,
+  onDraftCreated: (id: string) => Promise<void>,
+  opts: { edited?: boolean } = {},
+): Promise<SendResult> {
+  const ring = writeRing(keys, draft);
+  const writeKey = ring.write;
   const all = [...draft.to, ...draft.cc, ...draft.bcc];
   if (all.length === 0) throw new Error("The message has no recipients.");
   if (all.length > MAX_RECIPIENTS) throw new Error(`At most ${MAX_RECIPIENTS} recipients per message.`);
@@ -578,11 +943,27 @@ export async function send(tokens: Tokens, keys: Unlocked, draft: Draft, onDraft
   const plans: Plan[] = [];
   for (const email of all) plans.push(await planRecipient(tokens, email, settings.MailSettings.Sign === 1));
 
-  const draftId = await saveDraft(tokens, keys, draft);
-  await onDraftCreated(draftId);
+  let draftId: string;
+  let draftAttachments: RawAttachment[];
+  if (draft.existingDraftId) {
+    draftId = draft.existingDraftId;
+    if (opts.edited) await updateDraft(tokens, keys, draftId, draft);
+    const current = await getMessage(tokens, draftId);
+    draftAttachments = current.Attachments ?? [];
+    await onDraftCreated(draftId);
+  } else {
+    const saved = await saveDraft(tokens, keys, draft);
+    draftId = saved.id;
+    draftAttachments = saved.attachments;
+    await onDraftCreated(draftId);
+  }
+
+  const attKeys = await unwrapDraftAttachments(draftAttachments, ring.read);
+
   // send_packages.go: one text/plain package, the body encrypted once under a
   // fresh session key and signed by the sender; each Proton recipient gets the
-  // session key wrapped to their key, plain recipients get it handed to Proton.
+  // session key (and any attachment session keys) wrapped to their key, plain
+  // recipients get them handed to Proton.
   const sessionKey = await generateSessionKey({ encryptionKeys: writeKey.toPublic() });
   const encrypted = (await encrypt({
     message: await createMessage({ text: draft.body }),
@@ -596,16 +977,39 @@ export async function send(tokens: Tokens, keys: Unlocked, draft: Draft, onDraft
     kind |= p.kind;
     if (p.kind === PKG_INTERNAL && p.key) {
       const packet = (await encryptSessionKey({ ...sessionKey, encryptionKeys: p.key, format: "binary" })) as Uint8Array;
-      addresses[p.email] = { Type: PKG_INTERNAL, BodyKeyPacket: toBase64(packet), Signature: 0 };
+      const entry: Record<string, unknown> = { Type: PKG_INTERNAL, BodyKeyPacket: toBase64(packet), Signature: 0 };
+      if (attKeys.length) {
+        const akp: Record<string, string> = {};
+        for (const ak of attKeys) {
+          const wrapped = (await encryptSessionKey({ ...ak.sessionKey, encryptionKeys: p.key, format: "binary" })) as Uint8Array;
+          akp[ak.id] = toBase64(wrapped);
+        }
+        entry.AttachmentKeyPackets = akp;
+      }
+      addresses[p.email] = entry;
     } else {
       addresses[p.email] = { Type: PKG_CLEAR, Signature: 0 };
     }
   }
   const pkg: Record<string, unknown> = { Addresses: addresses, MIMEType: "text/plain", Type: kind, Body: toBase64(encrypted) };
-  if (kind & PKG_CLEAR) pkg.BodyKey = { Key: toBase64(sessionKey.data), Algorithm: sessionKey.algorithm };
+  if (kind & PKG_CLEAR) {
+    pkg.BodyKey = { Key: toBase64(sessionKey.data), Algorithm: sessionKey.algorithm };
+    if (attKeys.length) {
+      const clearAtts: Record<string, { Key: string; Algorithm: string }> = {};
+      for (const ak of attKeys) {
+        clearAtts[ak.id] = { Key: toBase64(ak.sessionKey.data), Algorithm: ak.sessionKey.algorithm };
+      }
+      pkg.AttachmentKeys = clearAtts;
+    }
+  }
 
-  await call(tokens, "POST", `/mail/v4/messages/${protonId(draftId)}`, {
-    body: { ExpirationTime: null, AutoSaveContacts: 0, Packages: [pkg] },
-  });
-  return { draftId, recipients: plans.length };
+  const sendBody: Record<string, unknown> = { ExpirationTime: null, AutoSaveContacts: 0, Packages: [pkg] };
+  if (draft.sendAt) sendBody.DeliveryTime = draft.sendAt;
+
+  await call(tokens, "POST", `/mail/v4/messages/${protonId(draftId)}`, { body: sendBody });
+  return {
+    draftId,
+    recipients: plans.length,
+    ...(draft.sendAt ? { scheduledAt: new Date(draft.sendAt * 1000).toISOString() } : {}),
+  };
 }

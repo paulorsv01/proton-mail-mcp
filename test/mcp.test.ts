@@ -29,9 +29,9 @@ describe("tool annotations", () => {
   it("let only confirm_ tools change anything, and keep them out of the model's reach", async () => {
     const { tools } = await (await connect()).listTools();
     const writes = tools.filter((tool) => tool.annotations?.readOnlyHint === false).map((tool) => tool.name).sort();
-    expect(writes).toEqual(["confirm_draft", "confirm_label", "confirm_mark", "confirm_move", "confirm_send"]);
+    expect(writes).toEqual(["confirm_draft", "confirm_label", "confirm_mark", "confirm_move", "confirm_send", "confirm_unsubscribe"]);
     const cardOnly = (name: string) => name.startsWith("confirm_") || name === "cancel_action" || name === "action_status";
-    expect(tools.filter((t) => cardOnly(t.name)).length).toBe(7);
+    expect(tools.filter((t) => cardOnly(t.name)).length).toBe(8);
     for (const tool of tools.filter((t) => cardOnly(t.name))) {
       expect(tool._meta?.ui, tool.name).toMatchObject({ visibility: ["app"] });
     }
@@ -72,7 +72,7 @@ describe("HTTP surface", () => {
     expect(response.status).toBe(403);
   });
 
-  it("refuses clients that would send the token anywhere but claude.ai or chatgpt.com", async () => {
+  it("refuses clients that would send the token anywhere outside claude.ai, chatgpt.com or localhost", async () => {
     const register = await exports.default.fetch(`${base}/oauth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

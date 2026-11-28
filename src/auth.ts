@@ -2,6 +2,7 @@ import { AuthorizationError, CimdFetchError, type ConsentDescription, type OAuth
 import { renderSVG } from "uqr";
 import { APP_SCRIPT_PATH } from "./card";
 import { iconResponse } from "./icons";
+import type { ActionPreview } from "./mailbox";
 import { type AuthProps, mailbox } from "./mcp";
 import appScript from "./ui/mcp-app.vendor.js";
 
@@ -10,11 +11,29 @@ export type AuthEnv = Env & { OAUTH_PROVIDER: OAuthHelpers };
 const OWNER_USER_ID = "owner";
 export const ADMIN_PATH = "/admin";
 const ADMIN_POLL_PATH = "/admin/enroll";
+const CONFIRM_RE = /^\/confirm\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const SESSION_COOKIE = "pm_owner";
+const SESSION_TTL_S = 12 * 3600;
 
-// Only these clients may receive a token: a stranger who registers a client
-// cannot get one sent to their own server even if the owner is tricked into
-// pasting the owner token.
-const ALLOWED_REDIRECT_HOSTS = new Set(["claude.ai", "chatgpt.com"]);
+// Only claude.ai, chatgpt.com (HTTPS) and local loopback callbacks (for Claude
+// Code / Codex CLI / native MCP clients, RFC 8252) may receive an OAuth code.
+const WEB_REDIRECT_HOSTS = new Set(["claude.ai", "chatgpt.com"]);
+const LOCAL_REDIRECT_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+function checkRedirect(redirectUri: string): { allowed: boolean; host: string; isLocal: boolean } {
+  let url: URL;
+  try {
+    url = new URL(redirectUri);
+  } catch {
+    return { allowed: false, host: redirectUri, isLocal: false };
+  }
+  const host = url.hostname.toLowerCase();
+  if (WEB_REDIRECT_HOSTS.has(host) && url.protocol === "https:") return { allowed: true, host, isLocal: false };
+  if (LOCAL_REDIRECT_HOSTS.has(host) && (url.protocol === "http:" || url.protocol === "https:")) {
+    return { allowed: true, host: url.host, isLocal: true };
+  }
+  return { allowed: false, host: host || redirectUri, isLocal: false };
+}
 
 const escape = (value: string) => value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 
@@ -23,8 +42,30 @@ function page(status: number, body: string, headers = new Headers()): Response {
   headers.set("Cache-Control", "no-store");
   headers.set("Content-Security-Policy", "frame-ancestors 'none'");
   return new Response(
-    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<style>body{font:16px system-ui,sans-serif;max-width:32rem;margin:2rem auto;padding:0 1rem}svg{width:16rem;height:16rem}</style>${body}`,
+    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="color-scheme" content="light dark">
+<style>
+:root{color-scheme:light dark}
+body{font:15px/1.45 system-ui,sans-serif;max-width:36rem;margin:2rem auto;padding:0 1rem;color:light-dark(#141413,#faf9f5);background:light-dark(#fff,#171716)}
+svg{width:16rem;height:16rem}
+h1{font-size:1.25rem;margin:0 0 .75rem}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 12px;margin:0 0 1rem}
+dt{color:light-dark(#555,#bbb)}
+dd{margin:0;overflow-wrap:anywhere}
+dd.long{grid-column:1/-1;white-space:pre-wrap;padding:10px 12px;background:light-dark(#f5f4ed,#262624);border-radius:8px}
+ul.items{list-style:none;padding:0;margin:0 0 1rem;border:1px solid light-dark(#ddd,#333);border-radius:8px}
+ul.items li{padding:8px 12px;border-top:1px solid light-dark(#eee,#2c2c2a)}
+ul.items li:first-child{border-top:none}
+ul.items label{display:flex;gap:10px;align-items:flex-start;cursor:pointer}
+.meta{color:light-dark(#555,#aaa);font-size:.875rem}
+input[type=password],input[type=text],textarea{font:inherit;width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid light-dark(#ccc,#444);background:light-dark(#faf9f5,#262624);color:inherit}
+textarea{min-height:140px;resize:vertical}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:1rem}
+button{font:inherit;padding:8px 16px;border-radius:8px;cursor:pointer;border:1px solid light-dark(#bbb,#555);background:transparent;color:inherit}
+button.primary{border:none;font-weight:600;background:light-dark(#141413,#faf9f5);color:light-dark(#fff,#141413)}
+.status{padding:10px 12px;border-radius:8px;background:light-dark(#f5f4ed,#262624)}
+.status.ok{background:light-dark(#e9f1dc,#1b4614);color:light-dark(#265b19,#7ab948)}
+.status.err{background:light-dark(#f7ecec,#602a28);color:light-dark(#7f2c28,#ee8884)}
+</style>${body}`,
     { status, headers },
   );
 }
@@ -47,17 +88,69 @@ export async function isOwner(env: Env, presented: string): Promise<boolean> {
   return crypto.subtle.timingSafeEqual(digest, expectedBytes);
 }
 
+// HMAC helpers for the /confirm/<id> owner browser session & CSRF tokens.
+async function hmacKey(env: Env): Promise<CryptoKey | undefined> {
+  const secret = env.OWNER_TOKEN_SHA256?.trim().toLowerCase();
+  if (!secret || !/^[0-9a-f]{64}$/.test(secret)) return undefined;
+  return crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+}
+
+const toHex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const fromHex = (hex: string) => (/^[0-9a-f]+$/i.test(hex) && hex.length % 2 === 0 ? Uint8Array.from(hex.match(/../g)!, (b) => parseInt(b, 16)) : undefined);
+
+async function signValue(env: Env, value: string): Promise<string> {
+  const key = await hmacKey(env);
+  if (!key) throw new Error("OWNER_TOKEN_SHA256 not configured.");
+  return toHex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value)));
+}
+
+async function verifyValue(env: Env, value: string, sigHex: string): Promise<boolean> {
+  const key = await hmacKey(env);
+  const sig = fromHex(sigHex);
+  if (!key || !sig) return false;
+  return crypto.subtle.verify("HMAC", key, sig, new TextEncoder().encode(value));
+}
+
+function readCookie(request: Request, name: string): string | undefined {
+  const header = request.headers.get("Cookie");
+  if (!header) return undefined;
+  for (const part of header.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) return rest.join("=");
+  }
+  return undefined;
+}
+
+async function validSessionExp(request: Request, env: Env): Promise<string | undefined> {
+  const raw = readCookie(request, SESSION_COOKIE);
+  if (!raw) return undefined;
+  const [exp, sig] = raw.split(".");
+  if (!exp || !sig || !/^\d+$/.test(exp)) return undefined;
+  if (Number(exp) < Math.floor(Date.now() / 1000)) return undefined;
+  return (await verifyValue(env, `owner:${exp}`, sig)) ? exp : undefined;
+}
+
+async function createSessionCookie(request: Request, env: Env): Promise<string> {
+  const exp = String(Math.floor(Date.now() / 1000) + SESSION_TTL_S);
+  const sig = await signValue(env, `owner:${exp}`);
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return `${SESSION_COOKIE}=${exp}.${sig}; Path=/confirm; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_S}${secure}`;
+}
+
 const tokenField = `<p><label>Owner token<br><input type="password" name="token" autocomplete="current-password" required></label></p>`;
 
-function consentPage(details: ConsentDescription, handle: string): string {
+function consentPage(details: ConsentDescription, handle: string, redirect: { host: string; isLocal: boolean }): string {
   const name = escape(details.clientName);
+  const where = redirect.isLocal
+    ? `a local client on your machine (<strong>${escape(redirect.host)}</strong>)`
+    : `<strong>${escape(redirect.host)}</strong>`;
   return `<title>Authorize ${name}</title>
 <h1>Allow ${name} to access your e-mail?</h1>
-<p>Access goes to <strong>${escape(details.redirectHost)}</strong>.</p>
+<p>Access goes to ${where}.</p>
 <form method="post">
   <input type="hidden" name="handle" value="${escape(handle)}">
   ${tokenField}
-  <p><button name="decision" value="approve">Allow</button> <button name="decision" value="deny" formnovalidate>Deny</button></p>
+  <div class="actions"><button class="primary" name="decision" value="approve">Allow</button> <button name="decision" value="deny" formnovalidate>Deny</button></div>
 </form>`;
 }
 
@@ -67,11 +160,12 @@ async function authorize(request: Request, env: AuthEnv): Promise<Response> {
   if (request.method === "GET") {
     const authRequest = await oauth.parseAuthRequest(request);
     const details = await oauth.describeConsent(authRequest);
-    if (!ALLOWED_REDIRECT_HOSTS.has(details.redirectHost)) {
-      return page(400, `<p>This server only accepts connections from claude.ai and ChatGPT, not from ${escape(details.redirectHost)}.</p>`);
+    const redirect = checkRedirect(authRequest.redirectUri);
+    if (!redirect.allowed) {
+      return page(400, `<p>This server only accepts connections from claude.ai, ChatGPT, or localhost, not from ${escape(redirect.host)}.</p>`);
     }
     const consent = await oauth.beginConsent(authRequest);
-    return page(200, consentPage(details, consent.handle), consent.headers);
+    return page(200, consentPage(details, consent.handle, redirect), consent.headers);
   }
 
   if (request.method !== "POST") return new Response(null, { status: 405 });
@@ -93,6 +187,104 @@ async function authorize(request: Request, env: AuthEnv): Promise<Response> {
   });
   approved.headers.set("Location", redirectTo);
   return new Response(null, { status: 302, headers: approved.headers });
+}
+
+// ---- Web confirmation page for CLI clients without MCP App cards (/confirm/<id>) ----
+
+function renderConfirmPage(preview: ActionPreview, csrf: string): string {
+  const title = escape(preview.title);
+  if (preview.status !== "pending") {
+    const cls = preview.status === "done" ? "ok" : preview.status === "failed" ? "err" : "";
+    const msg = preview.result || (preview.status === "expired" ? "This action expired. Ask your assistant to prepare it again." : preview.status);
+    return `<title>${title}</title><h1>${title}</h1><div class="status ${cls}">${escape(msg)}</div>`;
+  }
+  const fieldsHtml = preview.fields
+    .filter((f) => !(preview.editable && (f.label === "Subject" || f.label === "Message")))
+    .map((f) => `<dt>${escape(f.label)}</dt><dd class="${f.long ? "long" : ""}">${escape(f.value)}</dd>`)
+    .join("");
+  const editorHtml = preview.editable && preview.draft
+    ? `<p><label>Subject<br><input type="text" name="subject" maxlength="300" value="${escape(preview.draft.subject)}"></label></p>
+       <p><label>Message<br><textarea name="body" maxlength="50000" required>${escape(preview.draft.body)}</textarea></label></p>`
+    : "";
+  const itemsHtml = preview.items.length
+    ? `<ul class="items">${preview.items
+        .map(
+          (item) => `<li><label><input type="checkbox" name="ids" value="${escape(item.id)}" checked><div><strong>${escape(item.from || item.domain || "Unknown sender")}</strong><div class="meta">${escape(item.subject)}</div></div></label></li>`,
+        )
+        .join("")}</ul>`
+    : "";
+  const saveDraftBtn = preview.canSaveDraft ? `<button name="decision" value="save_draft">Save draft</button>` : "";
+  const mins = Math.max(1, Math.ceil((preview.expiresAt - Date.now()) / 60_000));
+  return `<title>${title}</title>
+<h1>${title}</h1>
+${fieldsHtml ? `<dl>${fieldsHtml}</dl>` : ""}
+<form method="post">
+  <input type="hidden" name="csrf" value="${escape(csrf)}">
+  ${editorHtml}
+  ${itemsHtml}
+  <p class="meta">Expires in ${mins} min.</p>
+  <div class="actions">
+    <button name="decision" value="cancel" formnovalidate>Cancel</button>
+    ${saveDraftBtn}
+    <button class="primary" name="decision" value="confirm">Confirm</button>
+  </div>
+</form>`;
+}
+
+async function confirmWeb(request: Request, env: Env, actionId: string): Promise<Response> {
+  if (request.method === "GET") {
+    const exp = await validSessionExp(request, env);
+    if (!exp) {
+      return page(
+        200,
+        `<title>Review action</title><h1>Sign in to review this action</h1>
+<p>Enter your owner token to review and confirm this Proton Mail action.</p>
+<form method="post"><input type="hidden" name="step" value="unlock">${tokenField}<div class="actions"><button class="primary">Continue</button></div></form>`,
+      );
+    }
+    const preview = await mailbox().actionPreview(actionId);
+    if (!preview) return page(404, "<title>Not found</title><h1>Unknown action</h1><p>This confirmation link does not exist or already expired.</p>");
+    const csrf = await signValue(env, `csrf:${actionId}:${exp}`);
+    return page(200, renderConfirmPage(preview, csrf));
+  }
+
+  if (request.method !== "POST") return new Response(null, { status: 405 });
+  const form = await request.formData();
+
+  if (form.get("step") === "unlock") {
+    if (!(await isOwner(env, String(form.get("token") ?? "")))) return page(403, "<p>Invalid owner token.</p>");
+    const headers = new Headers({ Location: `/confirm/${actionId}`, "Set-Cookie": await createSessionCookie(request, env) });
+    return new Response(null, { status: 303, headers });
+  }
+
+  const exp = await validSessionExp(request, env);
+  const csrf = String(form.get("csrf") ?? "");
+  if (!exp || !(await verifyValue(env, `csrf:${actionId}:${exp}`, csrf))) {
+    return page(403, "<p>Your session expired. Reload the page and try again.</p>");
+  }
+
+  const decision = String(form.get("decision") ?? "");
+  if (decision === "cancel") {
+    const out = await mailbox().cancelByOwner(actionId);
+    return page(200, `<title>Cancelled</title><h1>Action cancelled</h1><div class="status ${out.ok ? "" : "err"}">${escape(out.ok ? out.value : out.error)}</div>`);
+  }
+  if (decision !== "confirm" && decision !== "save_draft") return page(400, "<p>Unknown decision.</p>");
+
+  const preview = await mailbox().actionPreview(actionId);
+  if (!preview) return page(404, "<p>Unknown action.</p>");
+  const ids = preview.items.length ? form.getAll("ids").map(String).filter(Boolean) : undefined;
+  const subject = preview.editable && form.has("subject") ? String(form.get("subject") ?? "") : undefined;
+  const body = preview.editable && form.has("body") ? String(form.get("body") ?? "") : undefined;
+  const out = await mailbox().confirmByOwner(actionId, {
+    ids: ids && ids.length < preview.items.length ? ids : ids?.length === 0 ? [] : undefined,
+    subject,
+    body,
+    saveAsDraft: decision === "save_draft",
+  });
+  return page(
+    out.ok ? 200 : 400,
+    `<title>${escape(preview.title)}</title><h1>${escape(preview.title)}</h1><div class="status ${out.ok ? "ok" : "err"}">${escape(out.ok ? out.value : out.error)}</div>`,
+  );
 }
 
 // ---- Proton sign-in: closed unless the owner opens it ----
@@ -135,7 +327,7 @@ async function admin(request: Request, env: Env): Promise<Response> {
     return page(200, `<title>Proton</title>
 <h1>Sign in to Proton</h1>
 <p>${enrolled ? `Active session for ${escape(email ?? "")}. Signing in again replaces it.` : "No Proton session."}</p>
-<form method="post">${tokenField}<p><button>Show QR code</button></p></form>`);
+<form method="post">${tokenField}<p><button class="primary">Show QR code</button></p></form>`);
   }
   if (request.method !== "POST") return new Response(null, { status: 405 });
   const form = await request.formData();
@@ -168,6 +360,8 @@ export const defaultHandler = {
         },
       });
     }
+    const confirmMatch = CONFIRM_RE.exec(pathname);
+    if (confirmMatch) return confirmWeb(request, env, confirmMatch[1]!);
     if (pathname === ADMIN_PATH) return enrollOpen(env) ? admin(request, env) : notFound();
     if (pathname === ADMIN_POLL_PATH) return enrollOpen(env) ? adminPoll(request) : notFound();
     if (pathname !== "/authorize") return notFound();

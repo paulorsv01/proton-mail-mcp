@@ -23,6 +23,11 @@ export const MSG_ID = `${"Qx7mR2kP9vL4wN8z".repeat(5)}aB3dE6==`;
 export const ATT_ID = `${"Ak8sD3fG6hJ9kL2z".repeat(5)}pQ1wE5==`;
 export const ATTACHMENT_TEXT = "%PDF-1.4 fatura de teste";
 export const THREAD_ID = `${"Tc5hJ1sY0uG7fK2q".repeat(5)}xW9eR4==`;
+export const EXISTING_DRAFT_ID = `${"Df2kL9mN4pQ7rS1t".repeat(5)}uV3wX5==`;
+export const ALIAS_MSG_ID = `${"Al6bC3dE8fG2hJ5k".repeat(5)}mN9pQ2==`;
+export const NEWS_ONECLICK_ID = `${"Ns1cV4bN7mK2jH5g".repeat(5)}fD8sA3==`;
+export const NEWS_MAILTO_ID = `${"Nm3xZ6cV9bN2mK5j".repeat(5)}hG8fD1==`;
+export const NEWS_LINK_ID = `${"Nl7qW2eR5tY8uI1o".repeat(5)}pA4sD9==`;
 
 type Captured = { method: string; path: string; body: unknown };
 
@@ -30,9 +35,11 @@ export type FakeAccount = {
   email: string;
   userKey: PrivateKey;
   addressKey: PrivateKey;
+  aliasKey: PrivateKey;
   friendKey: PrivateKey;
   requests: Captured[];
-  sent: { draft?: unknown; drafts?: number; packages?: unknown[] };
+  sent: { draft?: unknown; updatedDraft?: unknown; drafts?: number; packages?: unknown[]; deliveryTime?: number; sentId?: string };
+  unsubscribed: string[];
   forkApproved: boolean;
   forkKey?: Uint8Array;
   expireAccessOnce: boolean;
@@ -80,27 +87,68 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
     Keys: [{ ID: "ak", PrivateKey: lockedAddress.armor(), Token: tokenMessage, Signature: tokenSignature, Active: 1, Primary: 1, Flags: 3 }],
   };
 
-  // A second address, ordered first, so "sends from the owner" is tested.
+  // A second address, ordered first, so both default-owner and alias-reply are tested.
   const aliasRecord = {
-    ID: "addr-0", Email: "alias@proton.me", DisplayName: "", Status: 1, Send: 1, Receive: 1, Order: 0,
+    ID: "addr-0", Email: "alias@proton.me", DisplayName: "Owner Alias", Status: 1, Send: 1, Receive: 1, Order: 0,
     Keys: [{ ID: "alk", PrivateKey: (await encryptKey({ privateKey: alias.privateKey, passphrase: KEY_PASSWORD })).armor(), Active: 1, Primary: 1, Flags: 3 }],
   };
 
-  const incoming = async (text: string) => encrypt({ message: await createMessage({ text }), encryptionKeys: address.publicKey });
+  const incoming = async (text: string, pub: PublicKey = address.publicKey) =>
+    encrypt({ message: await createMessage({ text }), encryptionKeys: pub });
   // An attachment the way Proton stores one: a data packet, and key packets
   // for the address key listed on the message.
   const attKey = await generateSessionKey({ encryptionKeys: address.publicKey });
   const attData = (await encrypt({ message: await createMessage({ binary: new TextEncoder().encode(ATTACHMENT_TEXT) }), sessionKey: attKey, format: "binary" })) as Uint8Array;
   const attKeyPackets = (await encryptSessionKey({ ...attKey, encryptionKeys: address.publicKey, format: "binary" })) as Uint8Array;
+
   const messages: Record<string, Record<string, unknown>> = {
     [MSG_ID]: {
       ID: MSG_ID, ConversationID: THREAD_ID, AddressID: "addr-1", Subject: "Fatura de novembro",
       Sender: { Name: "Loja", Address: "loja@example.com" }, ToList: [{ Name: "", Address: email }], CCList: [{ Address: "friend@proton.me" }],
-      ReplyTos: [{ Address: "faturas@example.com" }], Time: 1_795_000_000, Unread: 1, NumAttachments: 1, MIMEType: "text/html", LabelIDs: ["0", "5"],
+      ReplyTos: [{ Address: "faturas@example.com" }], Time: 1_795_000_000, Unread: 1, NumAttachments: 1, MIMEType: "text/html", LabelIDs: ["0", "5", "10"],
       Attachments: [{ ID: ATT_ID, Name: "fatura.pdf", MIMEType: "application/pdf", Size: 24, KeyPackets: toBase64(attKeyPackets) }],
       Body: await incoming("<p>Olá</p><script>alert(1)</script><p>Segue a fatura.</p>"),
     },
+    [ALIAS_MSG_ID]: {
+      ID: ALIAS_MSG_ID, ConversationID: `${ALIAS_MSG_ID}-t`, AddressID: "addr-0", Subject: "Contato pelo alias",
+      Sender: { Name: "Cliente", Address: "cliente@example.com" }, ToList: [{ Name: "", Address: "alias@proton.me" }], CCList: [],
+      Time: 1_795_000_050, Unread: 1, NumAttachments: 0, MIMEType: "text/plain", LabelIDs: ["0", "5"],
+      Body: await incoming("Oi no alias!", alias.publicKey),
+    },
+    [EXISTING_DRAFT_ID]: {
+      ID: EXISTING_DRAFT_ID, ConversationID: `${EXISTING_DRAFT_ID}-t`, AddressID: "addr-1", Subject: "Rascunho antigo",
+      Sender: { Name: "Owner", Address: email }, ToList: [{ Name: "", Address: "friend@proton.me" }], CCList: [], BCCList: [],
+      Time: 1_795_000_020, Unread: 0, NumAttachments: 1, MIMEType: "text/plain", LabelIDs: ["1", "8", "5"], Flags: 0,
+      Attachments: [{ ID: ATT_ID, Name: "fatura.pdf", MIMEType: "application/pdf", Size: 24, KeyPackets: toBase64(attKeyPackets) }],
+      Body: await incoming("Texto inicial do rascunho."),
+    },
+    [NEWS_ONECLICK_ID]: {
+      ID: NEWS_ONECLICK_ID, ConversationID: `${NEWS_ONECLICK_ID}-t`, AddressID: "addr-1", Subject: "Newsletter semanal",
+      Sender: { Name: "Digest", Address: "news@digest.example" }, ToList: [{ Address: email }], CCList: [],
+      Time: 1_795_000_030, Unread: 1, NumAttachments: 0, MIMEType: "text/plain", LabelIDs: ["0", "5"],
+      UnsubscribeMethods: { OneClick: "OneClick" },
+      Body: await incoming("Novidades da semana."),
+    },
+    [NEWS_MAILTO_ID]: {
+      ID: NEWS_MAILTO_ID, ConversationID: `${NEWS_MAILTO_ID}-t`, AddressID: "addr-0", Subject: "Lista por email",
+      Sender: { Name: "Lista", Address: "lista@mail.example" }, ToList: [{ Address: "alias@proton.me" }], CCList: [],
+      Time: 1_795_000_040, Unread: 1, NumAttachments: 0, MIMEType: "text/plain", LabelIDs: ["0", "5"],
+      UnsubscribeMethods: { Mailto: { ToList: ["leave@mail.example"], Subject: "Leave", Body: "Unsubscribe me" } },
+      Body: await incoming("Mensagem da lista.", alias.publicKey),
+    },
+    [NEWS_LINK_ID]: {
+      ID: NEWS_LINK_ID, ConversationID: `${NEWS_LINK_ID}-t`, AddressID: "addr-1", Subject: "Só link",
+      Sender: { Name: "WebList", Address: "web@list.example" }, ToList: [{ Address: email }], CCList: [],
+      Time: 1_795_000_045, Unread: 1, NumAttachments: 0, MIMEType: "text/plain", LabelIDs: ["0", "5"],
+      UnsubscribeMethods: { HttpClient: "https://list.example/unsubscribe?id=123" },
+      Body: await incoming("Clique para sair."),
+    },
   };
+
+  const contacts = [
+    { ID: "c1", Name: "Maria Silva", Email: "maria@example.com", Defaults: 1, LastUsedTime: 1_795_000_500 },
+    { ID: "c2", Name: "Amigo Proton", Email: "friend@proton.me", Defaults: 1, LastUsedTime: 1_795_000_100 },
+  ];
 
   let localKey = "";
   let tokens = { uid: "uid-owner", access: "access-1", refresh: "refresh-1" };
@@ -112,9 +160,11 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
     email,
     userKey: user.privateKey,
     addressKey: address.privateKey,
+    aliasKey: alias.privateKey,
     friendKey: friend.privateKey,
     requests: [],
     sent: {},
+    unsubscribed: [],
     forkApproved: false,
     expireAccessOnce: false,
     breakAddressToken: false,
@@ -192,9 +242,52 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
         });
         return reply(200, { Messages: found });
       }
+      if (route === "GET /mail/v4/messages/count") {
+        return reply(200, {
+          Counts: [
+            { LabelID: "0", Total: 5, Unread: 5 },
+            { LabelID: "8", Total: 1, Unread: 0 },
+            { LabelID: "10", Total: 1, Unread: 1 },
+            { LabelID: "folder-faturas", Total: 3, Unread: 1 },
+            { LabelID: "label-urgente", Total: 2, Unread: 2 },
+          ],
+        });
+      }
       if (route === "GET /mail/v4/messages") {
-        const list = Object.values(messages).map(({ Body: _, ...meta }) => meta);
+        const wantAtt = url.searchParams.get("Attachments") === "1";
+        const label = url.searchParams.get("LabelID");
+        const list = Object.values(messages)
+          .filter((m) => (!label || (m.LabelIDs as string[] | undefined)?.includes(label)) && (!wantAtt || Number(m.NumAttachments) > 0))
+          .map(({ Body: _, ...meta }) => meta);
         return reply(200, { Total: list.length, Messages: list });
+      }
+      if (route === "GET /mail/v4/conversations") {
+        const wantAtt = url.searchParams.get("Attachments") === "1";
+        const convs = [
+          {
+            ID: THREAD_ID,
+            Subject: "Fatura de novembro",
+            NumMessages: 2,
+            NumUnread: 1,
+            NumAttachments: 1,
+            ContextTime: 1_795_000_000,
+            Senders: [{ Name: "Loja", Address: "loja@example.com" }],
+            Recipients: [{ Name: "", Address: email }],
+            Labels: [{ ID: "0" }, { ID: "10" }, { ID: "5" }],
+          },
+          {
+            ID: `${ALIAS_MSG_ID}-t`,
+            Subject: "Contato pelo alias",
+            NumMessages: 1,
+            NumUnread: 1,
+            NumAttachments: 0,
+            ContextTime: 1_795_000_050,
+            Senders: [{ Name: "Cliente", Address: "cliente@example.com" }],
+            Recipients: [{ Name: "", Address: "alias@proton.me" }],
+            Labels: [{ ID: "0" }, { ID: "5" }],
+          },
+        ].filter((c) => !wantAtt || c.NumAttachments > 0);
+        return reply(200, { Total: convs.length, Conversations: convs });
       }
       const message = /^GET \/mail\/v4\/messages\/([^/]+)$/.exec(route);
       if (message && messages[message[1]!]) return reply(200, { Message: messages[message[1]!] });
@@ -214,8 +307,24 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
         const ids = (body as { IDs: string[] }).IDs;
         return reply(200, { Code: 1001, Responses: ids.map((ID) => ({ ID, Response: { Code: 1000 } })) });
       }
+      const unsub = /^POST \/mail\/v4\/messages\/([^/]+)\/unsubscribe$/.exec(route);
+      if (unsub) {
+        account.unsubscribed.push(unsub[1]!);
+        return reply(200, {});
+      }
+      if (route === "PUT /mail/v4/messages/mark/unsubscribed") {
+        const ids = (body as { IDs: string[] }).IDs;
+        account.unsubscribed.push(...ids);
+        return reply(200, { Code: 1001, Responses: ids.map((ID) => ({ ID, Response: { Code: 1000 } })) });
+      }
       if (route === "GET /mail/v4/settings") return reply(200, { MailSettings: { Sign: 0 } });
-      if (route === "GET /contacts/v4/contacts/emails") return reply(200, { ContactEmails: [] });
+      if (route === "GET /contacts/v4/contacts/emails") {
+        const emailQuery = url.searchParams.get("Email");
+        if (emailQuery) {
+          return reply(200, { ContactEmails: contacts.filter((c) => c.Email.toLowerCase() === emailQuery.toLowerCase()) });
+        }
+        return reply(200, { Total: contacts.length, ContactEmails: contacts });
+      }
       if (route === "GET /core/v4/keys/all") {
         const target = url.searchParams.get("Email");
         if (target === "friend@proton.me") return reply(200, { Address: { Keys: [{ PublicKey: friend.publicKey.armor(), Flags: 3 }] }, Unverified: { Keys: [] } });
@@ -224,11 +333,32 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
       if (route === "POST /mail/v4/messages") {
         account.sent.drafts = (account.sent.drafts ?? 0) + 1;
         account.sent.draft = body;
-        return reply(200, { Message: { ID: "draft-1" } });
+        const akp = (body as { AttachmentKeyPackets?: Record<string, string> }).AttachmentKeyPackets;
+        const attachments = akp
+          ? Object.entries(akp).map(([origId, KeyPackets]) => ({
+              ID: `copied-${origId.slice(0, 8)}`,
+              Name: "fatura.pdf",
+              MIMEType: "application/pdf",
+              Size: 24,
+              KeyPackets,
+            }))
+          : [];
+        return reply(200, { Message: { ID: "draft-1", Attachments: attachments } });
       }
-      if (route === "POST /mail/v4/messages/draft-1") {
-        account.sent.packages = (body as { Packages: unknown[] }).Packages;
-        return reply(200, { Sent: { ID: "draft-1" } });
+      const updateDraft = /^PUT \/mail\/v4\/messages\/([^/]+)$/.exec(route);
+      if (updateDraft && messages[updateDraft[1]!]) {
+        account.sent.updatedDraft = body;
+        const m = (body as { Message: Record<string, unknown> }).Message;
+        messages[updateDraft[1]!] = { ...messages[updateDraft[1]!], ...m };
+        return reply(200, { Message: messages[updateDraft[1]!] });
+      }
+      const sendDraft = /^POST \/mail\/v4\/messages\/([^/]+)$/.exec(route);
+      if (sendDraft) {
+        const b = body as { Packages: unknown[]; DeliveryTime?: number };
+        account.sent.sentId = sendDraft[1]!;
+        account.sent.packages = b.Packages;
+        account.sent.deliveryTime = b.DeliveryTime;
+        return reply(200, { Sent: { ID: sendDraft[1]! } });
       }
       return reply(404, { Code: 2501, Error: `fake: no route ${route}` });
     },

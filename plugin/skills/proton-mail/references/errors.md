@@ -7,6 +7,11 @@ Match the error text, then do what the row says.
 | "There is no Proton session, or it expired" | The Proton session was revoked or ran out | Sign in again: set the Worker secret `ENROLL_OPEN=1`, open `https://mail.example.com/admin`, scan the QR code with the Proton app, then delete `ENROLL_OPEN` |
 | "Proton asked for human verification" with a `verify.proton.me` link | Proton asked for a CAPTCHA | Open the link, solve it, then ask again. Show the link exactly as given |
 | "has its own sending settings", "publishes its own PGP key", "signs external messages" | The recipient needs encryption or signing this server does not build | Send that message from the Proton app |
+| "cannot send from this account" | Requested `from` alias is not enabled for sending | Show the available sending addresses listed in the error |
+| "This message is not a draft" | `prepare_update_draft` or `prepare_send_draft` was given a non-draft ID | Look up the draft in `search_mail(folder: "drafts")` |
+| "Scheduled send_at" | Schedule time is in the past (< 1 min) or > 90 days away | Ask for a valid future timestamp with timezone |
+| "only offers a web unsubscribe page" | The list has only a browser link, no one-click or mailto | Show the link so the owner can open it if they want |
+| "no unsubscribe header" | The message is not from a mailing list with `List-Unsubscribe` | Offer to archive, trash, or move it to spam instead |
 | "At most 15 recipients" | Too many recipients for one send | Split the recipients into smaller groups |
 | "already confirmed" | The card was clicked twice | Nothing to do; the action ran once |
 | "was cancelled" | The owner clicked Cancel on the card | Nothing changed; prepare it again only if the owner asks |

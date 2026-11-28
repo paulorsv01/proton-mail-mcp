@@ -18,6 +18,9 @@ export type CardContent = {
   items: CardItem[];
   expiresAt: number;
   replaces?: string;
+  editable?: boolean;
+  canSaveDraft?: boolean;
+  draft?: { subject: string; body: string };
 };
 
 // Styled with the host's variables (Claude passes colors, fonts and radii), with
@@ -33,6 +36,8 @@ body {
   color: var(--color-text-primary, light-dark(#141413, #faf9f5));
 }
 .card { display: flex; flex-direction: column; gap: 12px; padding: 16px; container-type: inline-size; }
+header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+header > div { min-width: 0; }
 h2 { margin: 0; font-size: var(--font-heading-md-size, 16px); line-height: var(--font-heading-md-line-height, 1.4); font-weight: var(--font-weight-semibold, 600); }
 .caption { margin: 0; font-size: var(--font-text-xs-size, 12px); color: var(--color-text-tertiary, light-dark(#73726c, #9c9a92)); }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; margin: 0; }
@@ -45,6 +50,15 @@ dd.long {
   border-radius: var(--border-radius-md, 8px);
 }
 dd.clamped { max-height: calc(1.4em * 8 + 20px); overflow: hidden; }
+.editor { display: flex; flex-direction: column; gap: 8px; }
+.editor label { display: flex; flex-direction: column; gap: 4px; color: var(--color-text-secondary, light-dark(#3d3d3a, #c2c0b6)); font-size: var(--font-text-xs-size, 12px); }
+.editor input, .editor textarea {
+  font: inherit; font-size: var(--font-text-sm-size, 14px); color: inherit;
+  background: var(--color-background-secondary, light-dark(#f5f4ed, #262624));
+  border: var(--border-width-regular, 0.5px) solid var(--color-border-primary, light-dark(#1f1e1d66, #dedcd166));
+  border-radius: var(--border-radius-md, 8px); padding: 8px 10px; box-sizing: border-box; width: 100%;
+}
+.editor textarea { resize: vertical; min-height: 120px; line-height: 1.4; }
 ul {
   list-style: none; margin: 0; padding: 0;
   border: var(--border-width-regular, 0.5px) solid var(--color-border-tertiary, light-dark(#1f1e1d26, #dedcd126));
@@ -63,10 +77,10 @@ li input { grid-row: 1 / 3; width: 18px; height: 18px; margin: 0; accent-color: 
 li.off .from, li.off .subject { color: var(--color-text-tertiary, light-dark(#73726c, #9c9a92)); text-decoration: line-through; }
 li.hidden { display: none; }
 footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-.actions { display: flex; gap: 8px; margin-left: auto; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
 button { font: inherit; min-height: 44px; padding: 0 16px; border-radius: var(--border-radius-md, 8px); cursor: pointer; }
 button:disabled { opacity: 0.5; cursor: default; }
-button:focus-visible, li input:focus-visible { outline: 2px solid var(--color-ring-primary, light-dark(#141413b3, #faf9f5b3)); outline-offset: 2px; }
+button:focus-visible, li input:focus-visible, .editor input:focus-visible, .editor textarea:focus-visible { outline: 2px solid var(--color-ring-primary, light-dark(#141413b3, #faf9f5b3)); outline-offset: 2px; }
 .primary {
   border: none; font-weight: var(--font-weight-semibold, 600);
   background: var(--color-background-inverse, light-dark(#141413, #faf9f5));
@@ -76,7 +90,7 @@ button:focus-visible, li input:focus-visible { outline: 2px solid var(--color-ri
   background: transparent; color: inherit;
   border: var(--border-width-regular, 0.5px) solid var(--color-border-primary, light-dark(#1f1e1d66, #dedcd166));
 }
-.link { align-self: flex-start; padding: 0; border: none; background: none; color: var(--color-text-info, light-dark(#3266ad, #80aadd)); }
+.link { align-self: flex-start; min-height: 32px; padding: 0; border: none; background: none; color: var(--color-text-info, light-dark(#3266ad, #80aadd)); }
 #status { padding: 10px 12px; border-radius: var(--border-radius-md, 8px); background: var(--color-background-secondary, light-dark(#f5f4ed, #262624)); }
 #status[data-tone="success"] { background: var(--color-background-success, light-dark(#e9f1dc, #1b4614)); color: var(--color-text-success, light-dark(#265b19, #7ab948)); }
 #status[data-tone="danger"] { background: var(--color-background-danger, light-dark(#f7ecec, #602a28)); color: var(--color-text-danger, light-dark(#7f2c28, #ee8884)); }
@@ -96,8 +110,15 @@ export function cardHtml(origin: string): string {
 <body>
 <main class="card" id="card" aria-busy="true">
   <div id="skeleton"><div class="skel wide"></div><p></p><div class="skel"></div><p></p><div class="skel"></div></div>
-  <header><h2 id="title"></h2><p class="caption" id="subtitle"></p></header>
+  <header>
+    <div><h2 id="title"></h2><p class="caption" id="subtitle"></p></div>
+    <button class="link" id="edit" hidden>Edit</button>
+  </header>
   <dl id="fields"></dl>
+  <div class="editor" id="editor" hidden>
+    <label>Subject<input id="edit-subject" type="text" maxlength="300"></label>
+    <label>Message<textarea id="edit-body" rows="8" maxlength="50000"></textarea></label>
+  </div>
   <ul id="items" aria-label="Items in this action"></ul>
   <button class="link" id="more" hidden></button>
   <div id="status" role="status" hidden></div>
@@ -105,6 +126,7 @@ export function cardHtml(origin: string): string {
     <p class="caption" id="expires"></p>
     <div class="actions" id="actions">
       <button class="secondary" id="cancel" disabled>Cancel</button>
+      <button class="secondary" id="save-draft" hidden disabled>Save draft</button>
       <button class="primary" id="confirm" disabled>Confirm</button>
     </div>
   </footer>
@@ -118,7 +140,7 @@ export function cardHtml(origin: string): string {
     return node;
   };
   const VISIBLE = 5;
-  const app = new App({ name: "Proton Mail confirmation", version: "0.2.0" }, {}, { autoResize: true });
+  const app = new App({ name: "Proton Mail confirmation", version: "0.3.0" }, {}, { autoResize: true });
 
   let context = {};
   const applyContext = (changed) => {
@@ -161,13 +183,23 @@ export function cardHtml(origin: string): string {
     return "From " + named + (rest > 0 ? " and " + rest + " more" : "");
   };
 
+  const editedDraft = () => {
+    if (!card?.sc.editable || !card.sc.draft) return {};
+    const subject = $("edit-subject").value;
+    const body = $("edit-body").value;
+    const changed = subject !== card.sc.draft.subject || body !== card.sc.draft.body;
+    return changed ? { subject, body } : {};
+  };
+
   const updateButtons = () => {
     if (!card || card.state !== "pending") return;
     const total = card.sc.items.length;
     const chosen = card.selected.size;
-    $("confirm").disabled = total > 0 && chosen === 0;
+    const emptyBody = Boolean(card.sc.editable && card.editing && !$("edit-body").value.trim());
+    $("confirm").disabled = (total > 0 && chosen === 0) || emptyBody;
     $("confirm").textContent = total > 0 && chosen < total ? "Confirm " + chosen + " of " + total : "Confirm";
     $("cancel").disabled = false;
+    if (card.sc.canSaveDraft) $("save-draft").disabled = emptyBody;
   };
 
   const showStatus = (tone, message) => {
@@ -191,7 +223,10 @@ export function cardHtml(origin: string): string {
     card.state = state;
     clearInterval(timer);
     $("actions").hidden = state !== "working";
+    $("edit").hidden = true;
     $("expires").textContent = "";
+    $("edit-subject").disabled = true;
+    $("edit-body").disabled = true;
     for (const box of document.querySelectorAll("#items input")) box.disabled = true;
     showStatus(TONES[state] ?? "", message);
   }
@@ -204,6 +239,19 @@ export function cardHtml(origin: string): string {
     }
   };
 
+  function toggleEdit(open) {
+    if (!card?.sc.editable) return;
+    card.editing = open;
+    $("editor").hidden = !open;
+    $("edit").textContent = open ? "Preview" : "Edit";
+    for (const node of document.querySelectorAll("[data-editable]")) node.hidden = open;
+    if (!open) {
+      for (const dd of document.querySelectorAll("[data-editable='Subject']")) dd.textContent = $("edit-subject").value;
+      for (const dd of document.querySelectorAll("[data-editable='Message']")) dd.textContent = $("edit-body").value;
+    }
+    updateButtons();
+  }
+
   function render(sc) {
     $("skeleton").hidden = true;
     $("card").removeAttribute("aria-busy");
@@ -211,14 +259,28 @@ export function cardHtml(origin: string): string {
     $("subtitle").textContent = sendersLine(sc.items);
     $("fields").replaceChildren(...sc.fields.flatMap((f) => {
       const value = make("dd", { textContent: String(f.value), className: f.long ? "long" : "" });
+      const label = make("dt", { textContent: String(f.label) });
+      if (sc.editable && (f.label === "Subject" || f.label === "Message")) {
+        label.dataset.editable = "label";
+        value.dataset.editable = f.label;
+      }
       if (f.long && String(f.value).split("\\n").length > 8) value.classList.add("clamped");
-      return [make("dt", { textContent: String(f.label) }), value];
+      return [label, value];
     }));
     for (const long of document.querySelectorAll("dd.clamped")) {
       const toggle = make("button", { className: "link", textContent: "Show the whole message" });
+      if (sc.editable) toggle.dataset.editable = "toggle";
       toggle.onclick = () => { long.classList.remove("clamped"); toggle.remove(); };
       long.after(toggle);
     }
+    if (sc.editable && sc.draft) {
+      $("edit-subject").value = String(sc.draft.subject ?? "");
+      $("edit-body").value = String(sc.draft.body ?? "");
+      $("edit").hidden = false;
+      $("edit").onclick = () => toggleEdit(!card.editing);
+      $("edit-body").oninput = updateButtons;
+    }
+    if (sc.canSaveDraft) $("save-draft").hidden = false;
     $("items").replaceChildren(...sc.items.map((item, index) => {
       const box = make("input", { type: "checkbox", checked: true });
       box.onchange = () => {
@@ -259,7 +321,7 @@ export function cardHtml(origin: string): string {
     }
     sc.fields = Array.isArray(sc.fields) ? sc.fields : [];
     sc.items = Array.isArray(sc.items) ? sc.items : [];
-    card = { sc, nonce, selected: new Set(sc.items.map((item) => item.id)), state: "pending" };
+    card = { sc, nonce, selected: new Set(sc.items.map((item) => item.id)), state: "pending", editing: false };
     render(sc);
     if (typeof sc.replaces === "string") channel?.postMessage({ replaced: sc.replaces });
     if (typeof nonce !== "string") return settle("failed", "The client did not pass the confirmation code to this card.");
@@ -280,31 +342,43 @@ export function cardHtml(origin: string): string {
     timer = setInterval(tick, 15000);
   };
 
-  $("confirm").onclick = async () => {
+  async function submit(saveAsDraft) {
     if (!card || card.state !== "pending") return;
     const { sc, nonce, selected } = card;
     const narrowed = sc.items.length > 0 && selected.size < sc.items.length;
-    const args = { actionId: sc.actionId, nonce, ...(narrowed ? { ids: [...selected] } : {}) };
+    const args = {
+      actionId: sc.actionId,
+      nonce,
+      ...(narrowed ? { ids: [...selected] } : {}),
+      ...editedDraft(),
+      ...(saveAsDraft ? { save_as_draft: true } : {}),
+    };
     $("confirm").disabled = true;
     $("cancel").disabled = true;
+    $("save-draft").disabled = true;
     showStatus("", "Working…");
     try {
       const result = await app.callServerTool({ name: sc.confirmTool, arguments: args });
       const message = result.content?.[0]?.text ?? (result.isError ? "Failed." : "Done.");
       settle(result.isError ? "failed" : "done", message);
-      await tellClaude((result.isError ? "The owner confirmed \\"" + sc.title + "\\", and it failed: " : "The owner confirmed \\"" + sc.title + "\\": ") + message);
+      const verb = saveAsDraft ? "saved as a draft" : "confirmed";
+      await tellClaude((result.isError ? "The owner " + verb + " \\"" + sc.title + "\\", and it failed: " : "The owner " + verb + " \\"" + sc.title + "\\": ") + message);
     } catch (error) {
       // The request may not have reached the server; the server refuses a
       // second execution, so asking again is safe.
       showStatus("danger", "No answer from the server (" + String(error?.message ?? error) + "). You can try again.");
       updateButtons();
     }
-  };
+  }
+
+  $("confirm").onclick = () => submit(false);
+  $("save-draft").onclick = () => submit(true);
 
   $("cancel").onclick = async () => {
     if (!card || card.state !== "pending") return;
     $("confirm").disabled = true;
     $("cancel").disabled = true;
+    $("save-draft").disabled = true;
     try {
       const result = await app.callServerTool({ name: "cancel_action", arguments: { actionId: card.sc.actionId, nonce: card.nonce } });
       const message = result.content?.[0]?.text ?? "Cancelled.";
