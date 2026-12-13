@@ -1,0 +1,4 @@
+# Local test values: the hash is of the test token in test/proton.test.ts.
+# Never deploy these; production secrets go through `wrangler secret put`.
+OWNER_TOKEN_SHA256=f3021e9bc56b3d1b4b6ad785df9f564696b4089ed971d0f4ca292dce4534a0af
+ENROLL_OPEN=0

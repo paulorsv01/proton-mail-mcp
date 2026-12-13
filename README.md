@@ -1,6 +1,6 @@
 # proton-mail-mcp
 
-A personal remote MCP server for Proton Mail. It runs on Cloudflare Workers Free and serves as a connector for claude.ai, ChatGPT, and local MCP clients (Claude Code, Codex CLI).
+A self-hosted remote MCP server for one Proton Mail account. Each owner deploys their own copy on Cloudflare Workers Free, and it serves as a connector for claude.ai, ChatGPT, and local MCP clients (Claude Code, Codex CLI).
 
 ## How it works
 
@@ -28,16 +28,25 @@ A personal remote MCP server for Proton Mail. It runs on Cloudflare Workers Free
 
 The protocol follows [proton-cli v5.6.0](https://github.com/roman-16/proton-cli/tree/v5.6.0). Proton's API is not official for third parties.
 
-## Run
+## Self-host
 
-```sh
-npm install
-npm test              # workerd tests, with proton-cli vectors and a simulated Proton
-npm run build         # dry run
-npm run vendor && npx wrangler deploy
-```
+You need a Cloudflare account with a domain on it, and a Proton account.
 
-Generate a random token and publish only its hash: `printf %s "$TOKEN" | shasum -a 256 | cut -d" " -f1 | npx wrangler secret put OWNER_TOKEN_SHA256`. Open and close `/admin` with `printf 1 | npx wrangler secret put ENROLL_OPEN` and `npx wrangler secret delete ENROLL_OPEN`. For local tests, both live in `.dev.vars`.
+1. Fork this repository and clone your fork.
+2. Replace the placeholders with your own values:
+   - `wrangler.jsonc`: `mail.example.com` in `routes` and `MCP_RESOURCE`, and `OWNER_EMAIL` (the only Proton address the Worker will accept).
+   - `plugin/.mcp.json` and `plugin/mcp.json`: the connector URL, `https://<your domain>/mcp`.
+3. Install and test:
+   ```sh
+   npm install
+   cp .dev.vars.example .dev.vars   # test-only values
+   npm test                         # workerd tests, with proton-cli vectors and a simulated Proton
+   npm run build                    # dry run
+   ```
+4. Deploy: `npx wrangler login`, then `npm run vendor && npx wrangler deploy`. Wrangler creates the KV namespace and the Durable Object.
+5. Generate a random owner token, keep it in a password manager, and publish only its hash: `printf %s "$TOKEN" | shasum -a 256 | cut -d" " -f1 | npx wrangler secret put OWNER_TOKEN_SHA256`.
+6. Sign in to Proton: open `/admin` with `printf 1 | npx wrangler secret put ENROLL_OPEN`, scan the QR code, then close it with `npx wrangler secret delete ENROLL_OPEN`.
+7. Connect your clients (see [Plugin](#plugin-claude-and-chatgpt)).
 
 ## Shut down
 
@@ -47,7 +56,11 @@ Generate a random token and publish only its hash: `printf %s "$TOKEN" | shasum 
 
 ## Plugin (Claude and ChatGPT)
 
-`plugin/` is a private plugin with the connector, two skills (`proton-mail` and `inbox-triage`) and the icon. `./scripts/package-plugin.sh` builds `dist/proton-mail-plugin.zip` for uploads, one zip for both: Claude reads `.claude-plugin/plugin.json` and `.mcp.json`, and ChatGPT reads `plugin.json` and `mcp.json`. The icon's source image, made with GPT image generation, is `plugin/assets/source/icon-generated.png`.
+`plugin/` is a plugin with the connector, two skills (`proton-mail` and `inbox-triage`) and the icon. `./scripts/package-plugin.sh` builds `dist/proton-mail-plugin.zip` for uploads, one zip for both: Claude reads `.claude-plugin/plugin.json` and `.mcp.json`, and ChatGPT reads `plugin.json` and `mcp.json`. The icon's source image, made with GPT image generation, is `plugin/assets/source/icon-generated.png`.
 
-- **Claude:** the repository is a marketplace (`.claude-plugin/marketplace.json`). Customize → Plugins → Add marketplace → `paulorsv01/proton-mail-mcp`, with **Sync automatically** on, then install **proton-mail**. A `git push` to main updates the plugin; no zip. Then connect the **proton** connector on the plugin's Connectors tab.
-- **ChatGPT:** the connector is the custom MCP server at chatgpt.com/plugins pointing to `https://mail.example.com/mcp`, with the icon `plugin/assets/icon.png`.
+- **Claude:** the repository is a marketplace (`.claude-plugin/marketplace.json`). Customize → Plugins → Add marketplace → `<your-user>/proton-mail-mcp` (your fork, so the connector URL is yours), with **Sync automatically** on, then install **proton-mail**. A `git push` to main updates the plugin; no zip. Then connect the **proton** connector on the plugin's Connectors tab.
+- **ChatGPT:** the connector is the custom MCP server at chatgpt.com/plugins pointing to `https://<your domain>/mcp`, with the icon `plugin/assets/icon.png`.
+
+## License
+
+[MIT](LICENSE). `test/fixtures` comes from proton-cli under its own MIT license.

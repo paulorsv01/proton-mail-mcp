@@ -1,7 +1,7 @@
 {
   "name": "paulorsv01",
   "owner": { "name": "Paulo Vieira" },
-  "metadata": { "description": "Paulo Vieira's personal plugins." },
+  "metadata": { "description": "Self-hosted Proton Mail connector for Claude." },
   "plugins": [
     {
       "name": "proton-mail",

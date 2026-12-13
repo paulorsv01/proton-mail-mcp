@@ -4,7 +4,7 @@ Match the error text, then do what the row says.
 
 | Error says | Cause | What to tell the owner |
 |---|---|---|
-| "There is no Proton session, or it expired" | The Proton session was revoked or ran out | Sign in again: set the Worker secret `ENROLL_OPEN=1`, open `https://mail.example.com/admin`, scan the QR code with the Proton app, then delete `ENROLL_OPEN` |
+| "There is no Proton session, or it expired" | The Proton session was revoked or ran out | Sign in again: set the Worker secret `ENROLL_OPEN=1`, open `/admin` on your Worker, scan the QR code with the Proton app, then delete `ENROLL_OPEN` |
 | "Proton asked for human verification" with a `verify.proton.me` link | Proton asked for a CAPTCHA | Open the link, solve it, then ask again. Show the link exactly as given |
 | "has its own sending settings", "publishes its own PGP key", "signs external messages" | The recipient needs encryption or signing this server does not build | Send that message from the Proton app |
 | "cannot send from this account" | Requested `from` alias is not enabled for sending | Show the available sending addresses listed in the error |

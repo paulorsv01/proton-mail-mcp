@@ -2,9 +2,10 @@
   "name": "proton-mail-mcp",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
-    "vendor": "cp node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js src/ui/mcp-app.vendor.js",
+    "vendor": "mkdir -p src/ui && cp node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js src/ui/mcp-app.vendor.js",
     "types": "wrangler types --strict-vars=false",
     "typecheck": "npm run types && tsc --noEmit",
     "test": "npm run vendor && vitest run",

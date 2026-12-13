@@ -17,8 +17,9 @@
   "durable_objects": { "bindings": [{ "name": "MAILBOX", "class_name": "Mailbox" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mailbox"] }],
   "vars": {
+    // Self-hosting: set your own domain here, in "routes" and in plugin/*.json.
     // MCP_RESOURCE is the public URL of /mcp. OWNER_EMAIL is the Proton address
-    // the Worker serves. The owner setup code is the secret OWNER_SETUP_CODE.
+    // the Worker serves. Secrets: OWNER_TOKEN_SHA256 and, while signing in, ENROLL_OPEN.
     "MCP_RESOURCE": "https://mail.example.com/mcp",
     "OWNER_EMAIL": "owner@proton.me"
   }

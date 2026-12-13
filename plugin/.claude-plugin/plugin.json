@@ -3,8 +3,8 @@
   "displayName": "Proton Mail",
   "version": "0.6.0",
   "description": "Search, read, organize, reply to, forward and send your Proton Mail from Claude, with every change confirmed on a card in the chat.",
-  "author": { "name": "Paulo Vieira", "url": "https://mail.example.com" },
-  "homepage": "https://mail.example.com",
-  "license": "UNLICENSED",
+  "author": { "name": "Paulo Vieira", "url": "https://github.com/paulorsv01" },
+  "homepage": "https://github.com/paulorsv01/proton-mail-mcp",
+  "license": "MIT",
   "keywords": ["email", "proton", "inbox"]
 }

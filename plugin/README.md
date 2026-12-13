@@ -1,10 +1,10 @@
-# Proton Mail (personal plugin)
+# Proton Mail plugin
 
-A private plugin for Claude and ChatGPT. It connects to the MCP server at `https://mail.example.com/mcp` and adds two skills.
+A plugin for Claude and ChatGPT. It connects to your own deployment of the MCP server (see the [main README](../README.md#self-host)) and adds two skills. Before installing, set your server URL in `.mcp.json` and `mcp.json`.
 
 ## Use it
 
-In Claude, add the marketplace `paulorsv01/proton-mail-mcp` (Customize → Plugins → Add marketplace, with **Sync automatically** on), install **proton-mail** and connect its **proton** connector, pasting the owner token on the authorization page. Then ask, for example, "what important mail arrived today?" or "reply to the shop's last e-mail". To change anything (send, reply, forward, move, mark, label), the assistant shows a card in the chat, and nothing happens until you click **Confirm**.
+In Claude, add your fork as a marketplace, `<your-user>/proton-mail-mcp` (Customize → Plugins → Add marketplace, with **Sync automatically** on), install **proton-mail** and connect its **proton** connector, pasting the owner token on the authorization page. Then ask, for example, "what important mail arrived today?" or "reply to the shop's last e-mail". To change anything (send, reply, forward, move, mark, label), the assistant shows a card in the chat, and nothing happens until you click **Confirm**.
 
 - `skills/proton-mail`: how to search, read and prepare changes.
 - `skills/inbox-triage`: an inbox summary and triage.
@@ -12,9 +12,9 @@ In Claude, add the marketplace `paulorsv01/proton-mail-mcp` (Customize → Plugi
 In Claude Code:
 
 ```
-/plugin install proton-mail --marketplace paulorsv01/proton-mail-mcp
+/plugin install proton-mail --marketplace <your-user>/proton-mail-mcp
 ```
 
 ## Data
 
-E-mail content passes through your Cloudflare Worker (`mail.example.com`) to the client you connected. The Proton session lives in the Worker's Durable Object. The plugin itself stores nothing.
+E-mail content passes through your own Cloudflare Worker to the client you connected. The Proton session lives in the Worker's Durable Object. The plugin itself stores nothing.
