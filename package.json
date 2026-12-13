@@ -1,8 +1,20 @@
 {
   "name": "proton-mail-mcp",
-  "version": "0.1.0",
+  "version": "0.6.0",
+  "description": "Self-hosted remote MCP server for Proton Mail on Cloudflare Workers, with a plugin for Claude and ChatGPT",
   "private": true,
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/paulorsv01/proton-mail-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/paulorsv01/proton-mail-mcp/issues"
+  },
+  "homepage": "https://github.com/paulorsv01/proton-mail-mcp#readme",
+  "engines": {
+    "node": ">=22"
+  },
   "type": "module",
   "scripts": {
     "vendor": "mkdir -p src/ui && cp node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js src/ui/mcp-app.vendor.js",
