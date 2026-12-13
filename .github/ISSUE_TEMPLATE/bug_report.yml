@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in the server or the plugin does not work as described.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste real e-mail content, addresses, tokens or session data.** Replace them with placeholders.
+        Security problems go through [private reporting](https://github.com/paulorsv01/proton-mail-mcp/security/advisories/new), not here.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Ask the assistant to ...
+        2. The tool `...` returns ...
+    validations:
+      required: true
+  - type: dropdown
+    id: client
+    attributes:
+      label: Client
+      multiple: true
+      options:
+        - claude.ai
+        - Claude desktop or mobile
+        - Claude Code
+        - ChatGPT
+        - Codex CLI
+        - Other MCP client
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: The release tag or the `main` commit your Worker runs.
+      placeholder: v0.6.0
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Error text or logs
+      description: The tool's error message, or redacted lines from `wrangler tail`.
+      render: text
