@@ -1,6 +1,14 @@
 # proton-mail-mcp
 
+[![CI](https://github.com/paulorsv01/proton-mail-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/paulorsv01/proton-mail-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A self-hosted remote MCP server for one Proton Mail account. Each owner deploys their own copy on Cloudflare Workers Free, and it serves as a connector for claude.ai, ChatGPT, and local MCP clients (Claude Code, Codex CLI).
+
+You ask in the chat ("what important mail arrived today?", "reply to the shop's last e-mail"). Reads run directly; anything that changes your mailbox shows a card in the chat and waits for your click.
+
+> [!NOTE]
+> This is an unofficial, community project. It is not affiliated with, endorsed by or supported by Proton AG. It uses Proton's private API, which can change without notice.
 
 ## How it works
 
@@ -60,6 +68,14 @@ You need a Cloudflare account with a domain on it, and a Proton account.
 
 - **Claude:** the repository is a marketplace (`.claude-plugin/marketplace.json`). Customize → Plugins → Add marketplace → `<your-user>/proton-mail-mcp` (your fork, so the connector URL is yours), with **Sync automatically** on, then install **proton-mail**. A `git push` to main updates the plugin; no zip. Then connect the **proton** connector on the plugin's Connectors tab.
 - **ChatGPT:** the connector is the custom MCP server at chatgpt.com/plugins pointing to `https://<your domain>/mcp`, with the icon `plugin/assets/icon.png`.
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup (no Cloudflare or Proton account needed to run the tests), and see the [open issues](https://github.com/paulorsv01/proton-mail-mcp/issues). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## Security
+
+This server holds a live mailbox session. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), never in a public issue.
 
 ## License
 
