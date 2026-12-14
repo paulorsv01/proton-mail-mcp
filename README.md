@@ -41,20 +41,29 @@ The protocol follows [proton-cli v5.6.0](https://github.com/roman-16/proton-cli/
 You need a Cloudflare account with a domain on it, and a Proton account.
 
 1. Fork this repository and clone your fork.
-2. Replace the placeholders with your own values:
+2. Identify the placeholders to replace after testing:
    - `wrangler.jsonc`: `mail.example.com` in `routes` and `MCP_RESOURCE`, and `OWNER_EMAIL` (the only Proton address the Worker will accept).
    - `plugin/.mcp.json` and `plugin/mcp.json`: the connector URL, `https://<your domain>/mcp`.
-3. Install and test:
+3. Install and test with the example configuration before changing the owner email:
    ```sh
-   npm install
+   npm ci
    cp .dev.vars.example .dev.vars   # test-only values
    npm test                         # workerd tests, with proton-cli vectors and a simulated Proton
    npm run build                    # dry run
    ```
-4. Deploy: `npx wrangler login`, then `npm run vendor && npx wrangler deploy`. Wrangler creates the KV namespace and the Durable Object.
+4. Set the values from step 2. Deploy: `npx wrangler login`, then `npm run vendor && npx wrangler deploy`. Wrangler creates the KV namespace and the Durable Object.
 5. Generate a random owner token, keep it in a password manager, and publish only its hash: `printf %s "$TOKEN" | shasum -a 256 | cut -d" " -f1 | npx wrangler secret put OWNER_TOKEN_SHA256`.
 6. Sign in to Proton: open `/admin` with `printf 1 | npx wrangler secret put ENROLL_OPEN`, scan the QR code, then close it with `npx wrangler secret delete ENROLL_OPEN`.
 7. Connect your clients (see [Plugin](#plugin-claude-and-chatgpt)).
+
+## Updates
+
+Deploy new code to the same Worker. Keep the MCP URL, owner email,
+OAuth KV namespace and Mailbox Durable Object binding unchanged.
+A routine deploy preserves both the client grants and the mailbox session.
+Keep enrollment closed. Open it only to replace an expired or revoked
+Proton session. Disconnecting a client and signing out of Proton are
+separate actions.
 
 ## Shut down
 
@@ -79,4 +88,4 @@ This server holds a live mailbox session. Report vulnerabilities privately as de
 
 ## License
 
-[MIT](LICENSE). `test/fixtures` comes from proton-cli under its own MIT license.
+[MIT](LICENSE). Thanks to Roman for [proton-cli v5.6.0](https://github.com/roman-16/proton-cli/tree/v5.6.0), the protocol reference and source of the [MIT-licensed key fixtures](test/fixtures/LICENSE).

@@ -6,3 +6,6 @@ worker-configuration.d.ts
 src/ui/mcp-app.vendor.js
 .owner-token
 dist/
+
+/deploy.local
+/wrangler.local.json
