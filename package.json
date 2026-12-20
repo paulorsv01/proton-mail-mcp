@@ -35,11 +35,11 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "1.10.0",
-    "@modelcontextprotocol/client": "2.4.0",
-    "typescript": "5.9.3",
-    "vitest": "4.1.5",
-    "wrangler": "4.169.0"
+    "@cloudflare/vitest-plugin": "1.12.1",
+    "@modelcontextprotocol/client": "2.5.0",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2",
+    "wrangler": "4.175.0"
   },
   "allowScripts": {
     "workerd@1.20260815.1": true,
