@@ -183,9 +183,7 @@ describe("Proton session through the Mailbox", () => {
 });
 
 describe("through the MCP tools the clients call", () => {
-  it("searches, reads, prepares a reply, and sends only with the nonce from _meta", async () => {
-    const account = await fakeAccount();
-    await enroll(account);
+  async function connectTools() {
     const { Client } = await import("@modelcontextprotocol/client");
     const { InMemoryTransport } = await import("@modelcontextprotocol/server");
     const { createServer } = await import("../src/mcp");
@@ -194,8 +192,13 @@ describe("through the MCP tools the clients call", () => {
     const client = new Client({ name: "test", version: "1.0.0" });
     await client.connect(clientSide);
     type Result = { content: { text: string }[]; structuredContent?: Record<string, unknown>; _meta?: Record<string, unknown>; isError?: boolean };
-    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args }) as Promise<Result>;
+    return (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args }) as Promise<Result>;
+  }
 
+  it("searches, reads, prepares a reply, and sends only with the nonce from _meta", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const call = await connectTools();
     const found = await call("search_mail", { folder: "inbox", keyword: "fatura" });
     expect(found.isError).toBeFalsy();
     expect(JSON.parse(found.content[0]!.text).messages[0].message_id).toBe(MSG_ID);
@@ -215,12 +218,30 @@ describe("through the MCP tools the clients call", () => {
     const sent = await call("confirm_send", { actionId, nonce });
     expect(sent.content[0]!.text).toBe("Sent to 1 recipient(s).");
     expect(account.sent.packages).toHaveLength(1);
+  });
 
-    const draft = await call("prepare_draft", { to: ["friend@proton.me"], subject: "Ideia", body: "Rascunho." });
-    const saved = await call("confirm_draft", {
-      actionId: draft.structuredContent?.actionId, nonce: draft._meta?.["proton-mail/nonce"],
+  it("prepares a draft with a private code and saves only after confirmation", async () => {
+    const account = await fakeAccount();
+    await enroll(account);
+    const call = await connectTools();
+    const draft = await call("prepare_draft", { to: ["friend@example.com"], subject: "Idea", body: "Preview" });
+    const id = draft.structuredContent?.actionId;
+    const code = draft._meta?.["proton-mail/nonce"] as string;
+    expect(code).toEqual(expect.any(String));
+    expect(draft.structuredContent).toMatchObject({
+      kind: "draft", confirmTool: "confirm_draft", draft: { subject: "Idea", body: "Preview" },
     });
+    expect(draft.content[0]!.text).toContain(new URL("/confirm/" + id, env.MCP_RESOURCE).href);
+    expect(JSON.stringify([draft.content, draft.structuredContent])).not.toContain(code);
+    const status = async () => JSON.parse((await call("action_status", { actionId: id })).content[0]!.text);
+    expect(await status()).toEqual({ status: "pending", result: expect.any(String), expiresAt: draft.structuredContent?.expiresAt });
+    expect((await call("confirm_draft", { actionId: id })).isError).toBe(true);
+    expect(account.sent.drafts).toBeUndefined();
+    const saved = await call("confirm_draft", { actionId: id, nonce: code });
     expect(saved.content[0]!.text).toBe("Draft saved in Proton's Drafts folder.");
+    expect(await status()).toMatchObject({ status: "done", result: saved.content[0]!.text });
+    expect(account.sent.drafts).toBe(1);
+    expect(account.sent.packages).toBeUndefined();
   });
 
   it("refuses enrollment when the owner's address key does not open, and says why", async () => {
@@ -260,8 +281,68 @@ describe("connecting a client with the owner token", () => {
         body: new URLSearchParams({ handle, decision: "approve", token }),
       });
     };
-    return { approve };
+    return { approve, client_id };
   }
+
+  it("delivers a draft card and its browser fallback through the authenticated HTTP entry point", async () => {
+    const { exports } = await import("cloudflare:workers");
+    const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
+    const { CARD_URI } = await import("../src/card");
+    const redirect = "http://127.0.0.1:43210/callback";
+    const { approve, client_id } = await authorizeFlow(redirect, "Local test client");
+    const ok = await approve(OWNER_TOKEN);
+    const code = new URL(ok.headers.get("Location")!).searchParams.get("code")!;
+    const response = await exports.default.fetch(new URL("/oauth/token", env.MCP_RESOURCE).href, {
+      method: "POST",
+      body: new URLSearchParams({
+        grant_type: "authorization_code", client_id, code, redirect_uri: redirect, resource: env.MCP_RESOURCE,
+        code_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", // RFC 7636 Appendix B
+      }),
+    });
+    expect(response.status).toBe(200);
+    const { access_token } = await response.json<{ access_token: string }>();
+    const account = await fakeAccount();
+    await enroll(account);
+    const client = new Client({ name: "local", version: "1" });
+    const transport = new StreamableHTTPClientTransport(new URL(env.MCP_RESOURCE), {
+      requestInit: { headers: { Authorization: `Bearer ${access_token}` } },
+      fetch: (input, init) => exports.default.fetch(new Request(input, init)),
+    });
+    await client.connect(transport);
+    try {
+      const { tools } = await client.listTools();
+      expect(tools.find((t) => t.name === "prepare_draft")?._meta?.ui).toMatchObject({ resourceUri: CARD_URI });
+      const resource = await client.readResource({ uri: CARD_URI });
+      expect(resource.contents[0]).toMatchObject({ mimeType: "text/html;profile=mcp-app", text: expect.stringContaining("app.ontoolresult") });
+      const draft = await client.callTool({ name: "prepare_draft", arguments: { body: "Test preview", to: ["team@example.com"] } });
+      expect(draft.structuredContent).toMatchObject({ kind: "draft", actionLabel: "Save draft" });
+      const { actionId } = draft.structuredContent as { actionId: string };
+      const url = new URL("/confirm/" + actionId, env.MCP_RESOURCE).href;
+      expect(draft.content[0]).toMatchObject({ text: expect.stringContaining(`[Review in browser](${url})`) });
+      const locked = await (await exports.default.fetch(url)).text();
+      expect(locked).toContain("Sign in to review");
+      expect(locked).not.toContain("Test preview");
+      expect(account.sent.draft).toBeUndefined();
+      const unlock = await exports.default.fetch(url, {
+        method: "POST", redirect: "manual", body: new URLSearchParams({ step: "unlock", token: OWNER_TOKEN }),
+      });
+      const cookie = unlock.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+      const preview = await (await exports.default.fetch(url, { headers: { Cookie: cookie } })).text();
+      expect(preview).toContain('value="confirm">Save draft</button>');
+      expect(preview).not.toContain("Send now");
+      expect(account.sent.draft).toBeUndefined();
+      const csrf = /name="csrf" value="([^"]+)"/.exec(preview)![1]!;
+      const saved = await exports.default.fetch(url, {
+        method: "POST", headers: { Cookie: cookie }, body: new URLSearchParams({ csrf, decision: "confirm" }),
+      });
+      expect(saved.status).toBe(200);
+      expect(await saved.text()).toContain("Draft saved in Proton&#39;s Drafts folder.");
+      expect(account.sent.drafts).toBe(1);
+      expect(account.sent.packages).toBeUndefined();
+    } finally {
+      await client.close();
+    }
+  });
 
   it("hands claude.ai an authorization code only with the right token, without any Proton step", async () => {
     const redirect = "https://claude.ai/api/mcp/auth_callback";

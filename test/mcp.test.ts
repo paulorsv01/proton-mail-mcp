@@ -33,7 +33,8 @@ describe("tool annotations", () => {
     const cardOnly = (name: string) => name.startsWith("confirm_") || name === "cancel_action" || name === "action_status";
     expect(tools.filter((t) => cardOnly(t.name)).length).toBe(8);
     for (const tool of tools.filter((t) => cardOnly(t.name))) {
-      expect(tool._meta?.ui, tool.name).toMatchObject({ visibility: ["app"] });
+      expect(tool._meta?.ui, tool.name).toEqual({ visibility: ["app"] });
+      expect(tool._meta?.["ui/resourceUri"]).toBeUndefined();
     }
     for (const tool of tools.filter((t) => t.name.startsWith("prepare_"))) {
       expect(tool._meta?.ui, tool.name).toMatchObject({ resourceUri: CARD_URI });
@@ -52,7 +53,13 @@ describe("confirmation card", () => {
 
   it("is served with a CSP limited to this Worker", async () => {
     const client = await connect();
+    const { resources } = await client.listResources();
+    expect(resources).toContainEqual(expect.objectContaining({ uri: CARD_URI, mimeType: "text/html;profile=mcp-app" }));
+    const legacy = await client.readResource({ uri: "ui://proton-mail/confirm.html" });
     const resource = await client.readResource({ uri: CARD_URI });
+    expect(legacy.contents[0]).toMatchObject({ text: cardHtml(base) });
+    expect(resource.contents[0]).toMatchObject({ text: cardHtml(base) });
+    expect(resources.find((r) => r.uri === CARD_URI)?._meta?.ui).toEqual(resource.contents[0]?._meta?.ui);
     const content = resource.contents[0] as { mimeType: string; _meta?: { ui?: { csp?: unknown } } };
     expect(content.mimeType).toBe("text/html;profile=mcp-app");
     expect(content._meta?.ui?.csp).toEqual({ resourceDomains: [base, "https://assets.claude.ai"], connectDomains: [] });

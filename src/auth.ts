@@ -1,3 +1,4 @@
+import { actionLabel, MAIL_ICON, REVIEW_STYLE } from "./review";
 import { AuthorizationError, CimdFetchError, type ConsentDescription, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { renderSVG } from "uqr";
 import { APP_SCRIPT_PATH } from "./card";
@@ -191,6 +192,18 @@ async function authorize(request: Request, env: AuthEnv): Promise<Response> {
 
 // ---- Web confirmation page for CLI clients without MCP App cards (/confirm/<id>) ----
 
+function reviewPage(status: number, body: string): Response {
+  return page(status, `<style>
+    body { background:light-dark(#f6f6fb,#181720); max-width:40rem; padding:0 10px; margin:clamp(12px,6vw,64px) auto }
+    ${REVIEW_STYLE}
+    .review { box-shadow:0 8px 32px #1912380a }
+
+  </style><main class="review" lang="en">
+    <header><div class="brand">${MAIL_ICON}Proton Mail</div><span class="meta">Owner review</span></header>
+    ${body}
+  </main>`);
+}
+
 function renderConfirmPage(preview: ActionPreview, csrf: string): string {
   const title = escape(preview.title);
   if (preview.status !== "pending") {
@@ -203,8 +216,8 @@ function renderConfirmPage(preview: ActionPreview, csrf: string): string {
     .map((f) => `<dt>${escape(f.label)}</dt><dd class="${f.long ? "long" : ""}">${escape(f.value)}</dd>`)
     .join("");
   const editorHtml = preview.editable && preview.draft
-    ? `<p><label>Subject<br><input type="text" name="subject" maxlength="300" value="${escape(preview.draft.subject)}"></label></p>
-       <p><label>Message<br><textarea name="body" maxlength="50000" required>${escape(preview.draft.body)}</textarea></label></p>`
+    ? `<div class="editor"><label>Subject<input type="text" name="subject" maxlength="300" value="${escape(preview.draft.subject)}"></label>
+       <label>Message<textarea name="body" maxlength="50000" required>${escape(preview.draft.body)}</textarea></label></div>`
     : "";
   const itemsHtml = preview.items.length
     ? `<ul class="items">${preview.items
@@ -216,17 +229,18 @@ function renderConfirmPage(preview: ActionPreview, csrf: string): string {
   const saveDraftBtn = preview.canSaveDraft ? `<button name="decision" value="save_draft">Save draft</button>` : "";
   const mins = Math.max(1, Math.ceil((preview.expiresAt - Date.now()) / 60_000));
   return `<title>${title}</title>
-<h1>${title}</h1>
+<div><h1>${title}</h1>${preview.kind === "draft" ? '<p class="caption">Saves to Drafts without sending.</p>' : ""}</div>
 ${fieldsHtml ? `<dl>${fieldsHtml}</dl>` : ""}
 <form method="post">
   <input type="hidden" name="csrf" value="${escape(csrf)}">
   ${editorHtml}
+  ${preview.items.length ? '<p class="caption">Only checked items will change.</p>' : ""}
   ${itemsHtml}
   <p class="meta">Expires in ${mins} min.</p>
   <div class="actions">
-    <button name="decision" value="cancel" formnovalidate>Cancel</button>
+    <button class="cancel" name="decision" value="cancel" formnovalidate>Cancel</button>
     ${saveDraftBtn}
-    <button class="primary" name="decision" value="confirm">Confirm</button>
+    <button class="primary" name="decision" value="confirm">${actionLabel(preview.kind, preview.fields.some((f) => f.label === "Scheduled"))}</button>
   </div>
 </form>`;
 }
@@ -235,24 +249,24 @@ async function confirmWeb(request: Request, env: Env, actionId: string): Promise
   if (request.method === "GET") {
     const exp = await validSessionExp(request, env);
     if (!exp) {
-      return page(
+      return reviewPage(
         200,
         `<title>Review action</title><h1>Sign in to review this action</h1>
-<p>Enter your owner token to review and confirm this Proton Mail action.</p>
+<p>Enter your owner token here to review the details. Signing in makes no changes. Never paste your token into chat.</p>
 <form method="post"><input type="hidden" name="step" value="unlock">${tokenField}<div class="actions"><button class="primary">Continue</button></div></form>`,
       );
     }
     const preview = await mailbox().actionPreview(actionId);
-    if (!preview) return page(404, "<title>Not found</title><h1>Unknown action</h1><p>This confirmation link does not exist or already expired.</p>");
+    if (!preview) return reviewPage(404, "<title>Not found</title><h1>Unknown action</h1><p>This confirmation link does not exist or already expired.</p>");
     const csrf = await signValue(env, `csrf:${actionId}:${exp}`);
-    return page(200, renderConfirmPage(preview, csrf));
+    return reviewPage(200, renderConfirmPage(preview, csrf));
   }
 
   if (request.method !== "POST") return new Response(null, { status: 405 });
   const form = await request.formData();
 
   if (form.get("step") === "unlock") {
-    if (!(await isOwner(env, String(form.get("token") ?? "")))) return page(403, "<p>Invalid owner token.</p>");
+    if (!(await isOwner(env, String(form.get("token") ?? "")))) return reviewPage(403, "<p>Invalid owner token.</p>");
     const headers = new Headers({ Location: `/confirm/${actionId}`, "Set-Cookie": await createSessionCookie(request, env) });
     return new Response(null, { status: 303, headers });
   }
@@ -260,18 +274,18 @@ async function confirmWeb(request: Request, env: Env, actionId: string): Promise
   const exp = await validSessionExp(request, env);
   const csrf = String(form.get("csrf") ?? "");
   if (!exp || !(await verifyValue(env, `csrf:${actionId}:${exp}`, csrf))) {
-    return page(403, "<p>Your session expired. Reload the page and try again.</p>");
+    return reviewPage(403, "<p>Your session expired. Reload the page and try again.</p>");
   }
 
   const decision = String(form.get("decision") ?? "");
   if (decision === "cancel") {
     const out = await mailbox().cancelByOwner(actionId);
-    return page(200, `<title>Cancelled</title><h1>Action cancelled</h1><div class="status ${out.ok ? "" : "err"}">${escape(out.ok ? out.value : out.error)}</div>`);
+    return reviewPage(200, `<title>Cancelled</title><h1>Action cancelled</h1><div class="status ${out.ok ? "" : "err"}">${escape(out.ok ? out.value : out.error)}</div>`);
   }
-  if (decision !== "confirm" && decision !== "save_draft") return page(400, "<p>Unknown decision.</p>");
+  if (decision !== "confirm" && decision !== "save_draft") return reviewPage(400, "<p>Unknown decision.</p>");
 
   const preview = await mailbox().actionPreview(actionId);
-  if (!preview) return page(404, "<p>Unknown action.</p>");
+  if (!preview) return reviewPage(404, "<p>Unknown action.</p>");
   const ids = preview.items.length ? form.getAll("ids").map(String).filter(Boolean) : undefined;
   const subject = preview.editable && form.has("subject") ? String(form.get("subject") ?? "") : undefined;
   const body = preview.editable && form.has("body") ? String(form.get("body") ?? "") : undefined;
@@ -281,7 +295,7 @@ async function confirmWeb(request: Request, env: Env, actionId: string): Promise
     body,
     saveAsDraft: decision === "save_draft",
   });
-  return page(
+  return reviewPage(
     out.ok ? 200 : 400,
     `<title>${escape(preview.title)}</title><h1>${escape(preview.title)}</h1><div class="status ${out.ok ? "ok" : "err"}">${escape(out.ok ? out.value : out.error)}</div>`,
   );

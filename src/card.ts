@@ -1,6 +1,7 @@
+import { MAIL_ICON, REVIEW_STYLE } from "./review";
 import type { CardItem } from "./proton/mail";
 
-export const CARD_URI = "ui://proton-mail/confirm.html";
+export const CARD_URI = "ui://proton-mail/confirm-v2.html";
 export const APP_SCRIPT_PATH = "/ui/mcp-app.js";
 export const NONCE_META_KEY = "proton-mail/nonce";
 export const CARD_CHANNEL = "proton-mail-cards";
@@ -14,6 +15,7 @@ export type CardContent = {
   kind: string;
   confirmTool: string;
   title: string;
+  actionLabel: string;
   fields: CardField[];
   items: CardItem[];
   expiresAt: number;
@@ -23,109 +25,62 @@ export type CardContent = {
   draft?: { subject: string; body: string };
 };
 
-// Styled with the host's variables (Claude passes colors, fonts and radii), with
-// fallbacks for hosts that pass none. The background stays transparent so the
-// card reads as part of the conversation.
 const STYLE = `
-:root { color-scheme: light dark; }
-html, body { margin: 0; background: transparent; }
-body {
-  font-family: var(--font-sans, system-ui, sans-serif);
-  font-size: var(--font-text-sm-size, 14px);
-  line-height: var(--font-text-sm-line-height, 1.4);
-  color: var(--color-text-primary, light-dark(#141413, #faf9f5));
-}
-.card { display: flex; flex-direction: column; gap: 12px; padding: 16px; container-type: inline-size; }
-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-header > div { min-width: 0; }
-h2 { margin: 0; font-size: var(--font-heading-md-size, 16px); line-height: var(--font-heading-md-line-height, 1.4); font-weight: var(--font-weight-semibold, 600); }
-.caption { margin: 0; font-size: var(--font-text-xs-size, 12px); color: var(--color-text-tertiary, light-dark(#73726c, #9c9a92)); }
-dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; margin: 0; }
-dl:empty, ul:empty, .caption:empty { display: none; }
-dt { color: var(--color-text-secondary, light-dark(#3d3d3a, #c2c0b6)); }
-dd { margin: 0; overflow-wrap: anywhere; }
-dd.long {
-  grid-column: 1 / -1; white-space: pre-wrap; padding: 10px 12px;
-  background: var(--color-background-secondary, light-dark(#f5f4ed, #262624));
-  border-radius: var(--border-radius-md, 8px);
-}
-dd.clamped { max-height: calc(1.4em * 8 + 20px); overflow: hidden; }
-.editor { display: flex; flex-direction: column; gap: 8px; }
-.editor label { display: flex; flex-direction: column; gap: 4px; color: var(--color-text-secondary, light-dark(#3d3d3a, #c2c0b6)); font-size: var(--font-text-xs-size, 12px); }
-.editor input, .editor textarea {
-  font: inherit; font-size: var(--font-text-sm-size, 14px); color: inherit;
-  background: var(--color-background-secondary, light-dark(#f5f4ed, #262624));
-  border: var(--border-width-regular, 0.5px) solid var(--color-border-primary, light-dark(#1f1e1d66, #dedcd166));
-  border-radius: var(--border-radius-md, 8px); padding: 8px 10px; box-sizing: border-box; width: 100%;
-}
-.editor textarea { resize: vertical; min-height: 120px; line-height: 1.4; }
-ul {
-  list-style: none; margin: 0; padding: 0;
-  border: var(--border-width-regular, 0.5px) solid var(--color-border-tertiary, light-dark(#1f1e1d26, #dedcd126));
-  border-radius: var(--border-radius-lg, 10px);
-}
-li + li { border-top: var(--border-width-regular, 0.5px) solid var(--color-border-tertiary, light-dark(#1f1e1d26, #dedcd126)); }
-li label {
-  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 10px; align-items: center;
-  min-height: 44px; padding: 6px 12px; box-sizing: border-box; cursor: pointer;
-}
-li input { grid-row: 1 / 3; width: 18px; height: 18px; margin: 0; accent-color: var(--color-text-primary, currentColor); }
-.from, .subject { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.from { font-weight: var(--font-weight-medium, 500); }
-.subject { grid-column: 2 / 4; color: var(--color-text-secondary, light-dark(#3d3d3a, #c2c0b6)); }
-.date { font-size: var(--font-text-xs-size, 12px); color: var(--color-text-tertiary, light-dark(#73726c, #9c9a92)); }
-li.off .from, li.off .subject { color: var(--color-text-tertiary, light-dark(#73726c, #9c9a92)); text-decoration: line-through; }
-li.hidden { display: none; }
-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
-button { font: inherit; min-height: 44px; padding: 0 16px; border-radius: var(--border-radius-md, 8px); cursor: pointer; }
-button:disabled { opacity: 0.5; cursor: default; }
-button:focus-visible, li input:focus-visible, .editor input:focus-visible, .editor textarea:focus-visible { outline: 2px solid var(--color-ring-primary, light-dark(#141413b3, #faf9f5b3)); outline-offset: 2px; }
-.primary {
-  border: none; font-weight: var(--font-weight-semibold, 600);
-  background: var(--color-background-inverse, light-dark(#141413, #faf9f5));
-  color: var(--color-text-inverse, light-dark(#ffffff, #141413));
-}
-.secondary {
-  background: transparent; color: inherit;
-  border: var(--border-width-regular, 0.5px) solid var(--color-border-primary, light-dark(#1f1e1d66, #dedcd166));
-}
-.link { align-self: flex-start; min-height: 32px; padding: 0; border: none; background: none; color: var(--color-text-info, light-dark(#3266ad, #80aadd)); }
-#status { padding: 10px 12px; border-radius: var(--border-radius-md, 8px); background: var(--color-background-secondary, light-dark(#f5f4ed, #262624)); }
-#status[data-tone="success"] { background: var(--color-background-success, light-dark(#e9f1dc, #1b4614)); color: var(--color-text-success, light-dark(#265b19, #7ab948)); }
-#status[data-tone="danger"] { background: var(--color-background-danger, light-dark(#f7ecec, #602a28)); color: var(--color-text-danger, light-dark(#7f2c28, #ee8884)); }
-#status[data-tone="warning"] { background: var(--color-background-warning, light-dark(#f6eedf, #483a0f)); color: var(--color-text-warning, light-dark(#5a4815, #d1a041)); }
-[hidden] { display: none !important; }
-.skel { height: 12px; border-radius: var(--border-radius-xs, 4px); background: var(--color-background-secondary, light-dark(#f5f4ed, #262624)); animation: pulse 1.4s ease-in-out infinite; }
-.skel.wide { width: 60%; height: 16px; }
-@keyframes pulse { 50% { opacity: 0.5; } }
-@media (prefers-reduced-motion: reduce) { .skel { animation: none; } }
-@container (max-width: 360px) { .date { display: none; } .actions { width: 100%; } .actions button { flex: 1; } }
+:root { color-scheme:light dark }
+body { margin:0 }
+${REVIEW_STYLE}
+.review #heading { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:10px }
+.review #heading:has(h2:empty) { display:none }
+.review #edit { background:var(--tint); padding:6px 12px }
+.review dd[data-editable="Subject"] { font-weight:600 }
+.review #items label { grid-template-columns:auto minmax(0,1fr) auto }
+.review #items input { grid-row:1/3 }
+.review .from { font-weight:600 }
+.review .subject { grid-column:2/4; color:var(--soft); font-size:13px }
+.review .date { font-size:12px; color:var(--soft) }
+.review .off { color:var(--soft); text-decoration:line-through }
+.review #more,.review .expand { align-self:center }
+.review .clamped { max-height:15em; overflow:hidden; mask-image:linear-gradient(black 85%,transparent) }
+.review .expand { grid-column:1/-1; justify-self:start }
+.review #selection { margin-bottom:-10px }
+.review #skeleton { background:var(--wash); border-radius:10px; padding:16px }
+.review #skeleton small { display:block; margin-top:4px; color:var(--soft) }
+@container (max-width:325px) { .review .date { display:none } }
 `;
 
 export function cardHtml(origin: string): string {
   return `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>Confirm</title>
+<html lang="en"><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>Confirm</title>
 <style>${STYLE}</style></head>
 <body>
-<main class="card" id="card" aria-busy="true">
-  <div id="skeleton"><div class="skel wide"></div><p></p><div class="skel"></div><p></p><div class="skel"></div></div>
+<main class="review" id="card" aria-busy="true">
   <header>
-    <div><h2 id="title"></h2><p class="caption" id="subtitle"></p></div>
-    <button class="link" id="edit" hidden>Edit</button>
+    <div class="brand">${MAIL_ICON}Proton Mail</div>
+    <span class="expiry" id="expires"></span>
   </header>
+  <div id="skeleton" role="status">Loading review…
+    <small>If the card doesn't load, use the review link in the chat.</small>
+  </div>
+  <div id="heading">
+    <div><h2 id="title"></h2><p class="caption" id="subtitle"></p></div>
+    <button class="link" id="edit" aria-expanded="false" aria-controls="editor" hidden>Edit</button>
+  </div>
   <dl id="fields"></dl>
   <div class="editor" id="editor" hidden>
     <label>Subject<input id="edit-subject" type="text" maxlength="300"></label>
-    <label>Message<textarea id="edit-body" rows="8" maxlength="50000"></textarea></label>
+    <label>Message<textarea id="edit-body" aria-describedby="body-error" rows="8" maxlength="50000"></textarea></label>
+    <span role="alert" id="body-error" hidden>Enter a message before continuing.</span>
+  </div>
+  <div class="bar" id="selection" hidden>
+    <span id="count" aria-live="polite"></span>
+    <button class="link" id="select-all" aria-controls="items"></button>
   </div>
   <ul id="items" aria-label="Items in this action"></ul>
   <button class="link" id="more" hidden></button>
-  <div id="status" role="status" hidden></div>
+  <div class="status" id="status" role="status" hidden></div>
   <footer id="footer" hidden>
-    <p class="caption" id="expires"></p>
     <div class="actions" id="actions">
-      <button class="secondary" id="cancel" disabled>Cancel</button>
+      <button class="cancel" id="cancel" disabled>Cancel</button>
       <button class="secondary" id="save-draft" hidden disabled>Save draft</button>
       <button class="primary" id="confirm" disabled>Confirm</button>
     </div>
@@ -140,7 +95,7 @@ export function cardHtml(origin: string): string {
     return node;
   };
   const VISIBLE = 5;
-  const app = new App({ name: "Proton Mail confirmation", version: "0.3.0" }, {}, { autoResize: true });
+  const app = new App({ name: "Proton Mail confirmation", version: "0.6.0" }, {}, { autoResize: true });
 
   let context = {};
   const applyContext = (changed) => {
@@ -156,7 +111,12 @@ export function cardHtml(origin: string): string {
 
   // Cards from this connector share an origin, so a newer card that corrects
   // an older one tells it to stand down.
-  const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(${JSON.stringify(CARD_CHANNEL)}) : null;
+  let channel;
+  try {
+    channel = new BroadcastChannel(${JSON.stringify(CARD_CHANNEL)});
+  } catch {
+    // Storage may be unavailable in an isolated frame. Server state remains authoritative.
+  }
   if (channel) channel.onmessage = (event) => {
     if (card && event.data?.replaced === card.sc.actionId) settle("replaced", "This card was replaced by a newer one.");
   };
@@ -164,6 +124,7 @@ export function cardHtml(origin: string): string {
   const formatDate = (iso) => {
     if (!iso) return "";
     const date = new Date(iso);
+    if (!Number.isFinite(date.getTime())) return "";
     const options = { timeZone: context.timeZone };
     const sameDay = date.toDateString() === new Date().toDateString();
     try {
@@ -180,6 +141,7 @@ export function cardHtml(origin: string): string {
     const top = [...counts.entries()].sort((a, b) => b[1] - a[1]);
     const named = top.slice(0, 3).map(([domain, n]) => domain + " (" + n + ")").join(", ");
     const rest = top.length - 3;
+    if (!named) return "";
     return "From " + named + (rest > 0 ? " and " + rest + " more" : "");
   };
 
@@ -195,9 +157,15 @@ export function cardHtml(origin: string): string {
     if (!card || card.state !== "pending") return;
     const total = card.sc.items.length;
     const chosen = card.selected.size;
-    const emptyBody = Boolean(card.sc.editable && card.editing && !$("edit-body").value.trim());
+    const emptyBody = Boolean(card.sc.editable && card.sc.draft && !$("edit-body").value.trim());
     $("confirm").disabled = (total > 0 && chosen === 0) || emptyBody;
-    $("confirm").textContent = total > 0 && chosen < total ? "Confirm " + chosen + " of " + total : "Confirm";
+    const label = card.sc.actionLabel || (card.sc.kind === "draft" ? "Save draft" : "Confirm");
+    $("confirm").textContent = total ? label + " (" + chosen + ")" : label;
+    $("count").textContent = chosen + " of " + total + " selected";
+    $("select-all").textContent = chosen === total ? "Clear selection" : "Select all";
+    $("edit-body").setCustomValidity(emptyBody ? "Enter a message." : "");
+    $("edit-body").setAttribute("aria-invalid", String(emptyBody));
+    $("body-error").hidden = !emptyBody;
     $("cancel").disabled = false;
     if (card.sc.canSaveDraft) $("save-draft").disabled = emptyBody;
   };
@@ -210,8 +178,9 @@ export function cardHtml(origin: string): string {
 
   const tick = () => {
     const left = card.sc.expiresAt - Date.now();
-    if (left <= 0) return settle("expired", "This card expired. Ask Claude to prepare it again.");
+    if (left <= 0) return settle("expired", "This card expired. Ask for a new review.");
     const minutes = Math.ceil(left / 60000);
+    $("expires").dataset.soon = String(minutes <= 2);
     $("expires").textContent = minutes > 1 ? "Expires in " + minutes + " min" : "Expires in under a minute";
   };
 
@@ -222,16 +191,15 @@ export function cardHtml(origin: string): string {
     if (!card) return;
     card.state = state;
     clearInterval(timer);
-    $("actions").hidden = state !== "working";
+    $("footer").hidden = true;
+    $("selection").hidden = true;
     $("edit").hidden = true;
     $("expires").textContent = "";
-    $("edit-subject").disabled = true;
-    $("edit-body").disabled = true;
-    for (const box of document.querySelectorAll("#items input")) box.disabled = true;
+    disableControls(true);
     showStatus(TONES[state] ?? "", message);
   }
 
-  const tellClaude = async (message) => {
+  const tellHost = async (message) => {
     try {
       await app.updateModelContext({ content: [{ type: "text", text: message }] });
     } catch {
@@ -241,13 +209,20 @@ export function cardHtml(origin: string): string {
 
   function toggleEdit(open) {
     if (!card?.sc.editable) return;
+    if (!open && !$("edit-body").reportValidity()) return;
     card.editing = open;
+    $("edit").setAttribute("aria-expanded", String(open));
     $("editor").hidden = !open;
     $("edit").textContent = open ? "Preview" : "Edit";
+    if (open) $("edit-subject").focus();
     for (const node of document.querySelectorAll("[data-editable]")) node.hidden = open;
     if (!open) {
       for (const dd of document.querySelectorAll("[data-editable='Subject']")) dd.textContent = $("edit-subject").value;
-      for (const dd of document.querySelectorAll("[data-editable='Message']")) dd.textContent = $("edit-body").value;
+      for (const dd of document.querySelectorAll("[data-editable='Message']")) {
+        dd.textContent = $("edit-body").value;
+        dd.classList.remove("clamped");
+      }
+      document.querySelector(".expand[data-editable]")?.remove();
     }
     updateButtons();
   }
@@ -256,7 +231,15 @@ export function cardHtml(origin: string): string {
     $("skeleton").hidden = true;
     $("card").removeAttribute("aria-busy");
     $("title").textContent = String(sc.title);
-    $("subtitle").textContent = sendersLine(sc.items);
+    $("subtitle").textContent = sc.kind === "draft" ? "Saves to Drafts without sending." : sendersLine(sc.items);
+    $("selection").hidden = !sc.items.length;
+    $("select-all").onclick = () => {
+      if (card.state !== "pending") return;
+      const select = card.selected.size !== sc.items.length;
+      for (const box of document.querySelectorAll("#items input")) {
+        if (box.checked !== select) box.click();
+      }
+    };
     $("fields").replaceChildren(...sc.fields.flatMap((f) => {
       const value = make("dd", { textContent: String(f.value), className: f.long ? "long" : "" });
       const label = make("dt", { textContent: String(f.label) });
@@ -268,7 +251,7 @@ export function cardHtml(origin: string): string {
       return [label, value];
     }));
     for (const long of document.querySelectorAll("dd.clamped")) {
-      const toggle = make("button", { className: "link", textContent: "Show the whole message" });
+      const toggle = make("button", { className: "link expand", textContent: "Show full message" });
       if (sc.editable) toggle.dataset.editable = "toggle";
       toggle.onclick = () => { long.classList.remove("clamped"); toggle.remove(); };
       long.after(toggle);
@@ -288,7 +271,7 @@ export function cardHtml(origin: string): string {
         row.classList.toggle("off", !box.checked);
         updateButtons();
       };
-      const row = make("li", { className: index >= VISIBLE ? "hidden" : "" },
+      const row = make("li", { hidden: index >= VISIBLE },
         make("label", {},
           box,
           make("span", { className: "from", textContent: String(item.from || item.domain || "Unknown sender") }),
@@ -302,7 +285,7 @@ export function cardHtml(origin: string): string {
       $("more").hidden = false;
       $("more").textContent = "Show all " + sc.items.length;
       $("more").onclick = () => {
-        for (const row of document.querySelectorAll("#items li.hidden")) row.classList.remove("hidden");
+        for (const row of document.querySelectorAll("#items li[hidden]")) row.hidden = false;
         $("more").hidden = true;
       };
     }
@@ -312,38 +295,63 @@ export function cardHtml(origin: string): string {
   app.ontoolresult = async (result) => {
     if (!context.theme) applyContext(app.getHostContext() ?? {});
     const sc = result.structuredContent;
-    // ChatGPT also exposes the hidden _meta as window.openai.toolResponseMetadata.
-    const meta = result._meta ?? globalThis.openai?.toolResponseMetadata;
-    const nonce = meta?.[${JSON.stringify(NONCE_META_KEY)}];
+    if (card) return; // A replay must not reset edits or revive a settled action.
     if (!sc || typeof sc.actionId !== "string") {
+      $("card").removeAttribute("aria-busy");
       $("skeleton").hidden = true;
       return showStatus("danger", "This result has no action to confirm.");
     }
+    // Some hosts deliver an empty result._meta and supply widget metadata separately.
+    const key = ${JSON.stringify(NONCE_META_KEY)};
+    const widget = globalThis.openai?.toolResponseMetadata;
+    const matchingNonce = (r) => r?.structuredContent?.actionId === sc.actionId ? r._meta?.[key] : undefined;
+    const nonce = result._meta?.[key] ?? matchingNonce(widget?.mcp_tool_result)
+      ?? matchingNonce(widget?.call_tool_result) ?? widget?.[key];
     sc.fields = Array.isArray(sc.fields) ? sc.fields : [];
     sc.items = Array.isArray(sc.items) ? sc.items : [];
-    card = { sc, nonce, selected: new Set(sc.items.map((item) => item.id)), state: "pending", editing: false };
+    card = { sc, nonce, selected: new Set(sc.items.map((item) => item.id)), state: "loading", editing: false };
     render(sc);
+    disableControls(true);
     if (typeof sc.replaces === "string") channel?.postMessage({ replaced: sc.replaces });
-    if (typeof nonce !== "string") return settle("failed", "The client did not pass the confirmation code to this card.");
 
     // The card starts from scratch whenever the conversation is reopened, so
     // the server says whether this action already ran.
     try {
       const reply = await app.callServerTool({ name: "action_status", arguments: { actionId: sc.actionId } });
+      if (card.sc !== sc || card.state !== "loading") return;
       const status = JSON.parse(reply.content?.[0]?.text ?? "{}");
       const finals = { done: "done", failed: "failed", cancelled: "cancelled", replaced: "replaced", expired: "expired" };
-      if (finals[status.status]) return settle(finals[status.status], status.result || "This card expired. Ask Claude to prepare it again.");
+      if (finals[status.status]) return settle(finals[status.status], status.result || "This card expired. Ask for a new review.");
       if (status.status === "executing") return settle("working", "Running…");
     } catch {
       // Without an answer the card stays usable; the server refuses a second run anyway.
     }
-    updateButtons();
-    tick();
-    timer = setInterval(tick, 15000);
+    if (card.sc !== sc || card.state !== "loading") return;
+    if (typeof nonce !== "string" || nonce.length < 16 || nonce.length > 128) {
+      return settle("failed", "This chat did not provide a confirmation code. Use the review link in the chat to continue.");
+    }
+    setBusy(false);
   };
 
+  function disableControls(busy) {
+    for (const control of document.querySelectorAll("#actions button, #edit, #select-all, #items input, #editor input, #editor textarea")) {
+      control.disabled = busy;
+    }
+  }
+
+  function setBusy(busy) {
+    card.state = busy ? "working" : "pending";
+    disableControls(busy);
+    if (busy) clearInterval(timer);
+    else {
+      updateButtons();
+      tick();
+      if (card.state === "pending") timer = setInterval(tick, 15000);
+    }
+  }
+
   async function submit(saveAsDraft) {
-    if (!card || card.state !== "pending") return;
+    if (!card || card.state !== "pending" || $(saveAsDraft ? "save-draft" : "confirm").disabled) return;
     const { sc, nonce, selected } = card;
     const narrowed = sc.items.length > 0 && selected.size < sc.items.length;
     const args = {
@@ -353,21 +361,17 @@ export function cardHtml(origin: string): string {
       ...editedDraft(),
       ...(saveAsDraft ? { save_as_draft: true } : {}),
     };
-    $("confirm").disabled = true;
-    $("cancel").disabled = true;
-    $("save-draft").disabled = true;
+    setBusy(true);
     showStatus("", "Working…");
     try {
       const result = await app.callServerTool({ name: sc.confirmTool, arguments: args });
       const message = result.content?.[0]?.text ?? (result.isError ? "Failed." : "Done.");
       settle(result.isError ? "failed" : "done", message);
       const verb = saveAsDraft ? "saved as a draft" : "confirmed";
-      await tellClaude((result.isError ? "The owner " + verb + " \\"" + sc.title + "\\", and it failed: " : "The owner " + verb + " \\"" + sc.title + "\\": ") + message);
-    } catch (error) {
-      // The request may not have reached the server; the server refuses a
-      // second execution, so asking again is safe.
-      showStatus("danger", "No answer from the server (" + String(error?.message ?? error) + "). You can try again.");
-      updateButtons();
+      await tellHost((result.isError ? "The owner " + verb + " \\"" + sc.title + "\\", and it failed: " : "The owner " + verb + " \\"" + sc.title + "\\": ") + message);
+    } catch {
+      showStatus("danger", "No response. Check the review link for the latest status before retrying.");
+      if (card.state === "working") setBusy(false);
     }
   }
 
@@ -376,22 +380,27 @@ export function cardHtml(origin: string): string {
 
   $("cancel").onclick = async () => {
     if (!card || card.state !== "pending") return;
-    $("confirm").disabled = true;
-    $("cancel").disabled = true;
-    $("save-draft").disabled = true;
+    setBusy(true);
+    showStatus("", "Cancelling…");
     try {
       const result = await app.callServerTool({ name: "cancel_action", arguments: { actionId: card.sc.actionId, nonce: card.nonce } });
       const message = result.content?.[0]?.text ?? "Cancelled.";
       settle(result.isError ? "failed" : "cancelled", message);
-      if (!result.isError) await tellClaude("The owner cancelled \\"" + card.sc.title + "\\". Nothing was changed.");
-    } catch (error) {
-      showStatus("danger", "No answer from the server (" + String(error?.message ?? error) + "). You can try again.");
-      updateButtons();
+      if (!result.isError) await tellHost("The owner cancelled \\"" + card.sc.title + "\\". Nothing was changed.");
+    } catch {
+      showStatus("danger", "No response. Check the review link for the latest status before retrying.");
+      if (card.state === "working") setBusy(false);
     }
   };
 
-  await app.connect();
-  applyContext(app.getHostContext() ?? {});
+  try {
+    await app.connect();
+    applyContext(app.getHostContext() ?? {});
+  } catch {
+    $("card").removeAttribute("aria-busy");
+    $("skeleton").hidden = true;
+    showStatus("warning", "Card unavailable. Use the review link in the chat.");
+  }
 </script>
 </body></html>`;
 }

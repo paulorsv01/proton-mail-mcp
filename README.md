@@ -5,7 +5,7 @@
 
 A self-hosted remote MCP server for one Proton Mail account. Each owner deploys their own copy on Cloudflare Workers Free, and it serves as a connector for claude.ai, ChatGPT, and local MCP clients (Claude Code, Codex CLI).
 
-You ask in the chat ("what important mail arrived today?", "reply to the shop's last e-mail"). Reads run directly; anything that changes your mailbox shows a card in the chat and waits for your click.
+You ask in the chat ("what important mail arrived today?", "reply to the shop's last e-mail"). Reads run directly; changes require your confirmation on a card or an authenticated review page.
 
 > [!NOTE]
 > This is an unofficial, community project. It is not affiliated with, endorsed by or supported by Proton AG. It uses Proton's private API, which can change without notice.
@@ -25,10 +25,12 @@ You ask in the chat ("what important mail arrived today?", "reply to the shop's 
   - `search_contacts`: contacts by name or e-mail, ordered by recency
   - `whoami`: checks the session and keys live
 - **Changes, only with a click:**
-  - `prepare_send`, `prepare_reply`, `prepare_forward` (carries original attachments by default), `prepare_draft`, `prepare_update_draft`, `prepare_send_draft`, `prepare_move` (with optional `mark_read: true`), `prepare_mark` (read, unread, star), `prepare_label`, and `prepare_unsubscribe` change nothing in Proton; they show a card in the chat.
+  - `prepare_send`, `prepare_reply`, `prepare_forward` (carries original attachments by default), `prepare_draft`, `prepare_update_draft`, `prepare_send_draft`, `prepare_move` (with optional `mark_read: true`), `prepare_mark` (read, unread, star), `prepare_label`, and `prepare_unsubscribe` change nothing in Proton; they request a card from the host.
   - Sends, replies, forwards, and existing drafts support optional `send_at` scheduling (`DeliveryTime`) and `from` alias selection (replies and forwards default to the receiving alias).
-  - The card's **Confirm** button calls `confirm_*` with a single-use code. An action never runs twice. On send/draft cards you can edit subject/body inline or click **Save draft** instead of sending; on moves/marks/labels you can untick items or click **Cancel**. A corrected `prepare_*` call with `replaces` retires the old card. When the card loads again later, `action_status` shows what happened.
-  - For CLI clients without confirmation cards (Claude Code, Codex CLI), every `prepare_*` call returns a `/confirm/<actionId>` link on the Worker, protected by the owner token (`HttpOnly; SameSite=Strict` session cookie + CSRF token), so you can review, edit, and confirm in a browser.
+  - The card's primary action (for example, **Save draft** or **Send now**) calls `confirm_*` with a single-use code. An action never runs twice. On send/draft cards you can edit subject/body inline or click **Save draft** instead of sending; on moves/marks/labels you can untick items or click **Cancel**. A corrected `prepare_*` call with `replaces` retires the old card. When the card loads again later, `action_status` shows what happened.
+  - If the host shows only text or the card lacks its confirmation code, every `prepare_*` call returns a `/confirm/<actionId>` link on the Worker, protected by the owner token (`HttpOnly; SameSite=Strict` session cookie + CSRF token), so you can review, edit, and confirm in a browser.
+  - To diagnose a missing card, check `tools/list` for `_meta.ui.resourceUri` on `prepare_draft` and `resources/read` for `text/html;profile=mcp-app`. The [MCP Apps host](https://modelcontextprotocol.io/extensions/apps/overview) loads the UI and delivers the tool result over the bridge. Text and structured output alone do not establish whether it rendered. The draft preview is model-visible. The single-use code belongs only in private tool metadata. Never paste it or the owner token into chat.
+  - After upgrading, refresh the connector's tool list. New cards use `ui://proton-mail/confirm-v2.html`. Earlier resource links remain readable. When testing a host, distinguish a missing frame (check tool discovery and host rendering), a stuck loading message (check the module request and bridge initialization), and a missing confirmation code (check private metadata delivery). Never log the payload or the code.
   - The card uses the host's colors and fonts (Claude passes them), so it follows light and dark mode.
 - **Sending:** plain text, to Proton addresses (end-to-end encrypted) and simple external addresses.
   - Refused when the contact has its own settings, the recipient publishes a PGP key, or the account signs external messages.
