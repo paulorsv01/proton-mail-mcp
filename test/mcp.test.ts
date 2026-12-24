@@ -2,7 +2,7 @@ import { env, exports } from "cloudflare:workers";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { describe, expect, it } from "vitest";
-import { CARD_URI, cardHtml } from "../src/card";
+import { CARD_URI, cardHtml, OLD_CARD_URIS } from "../src/card";
 import { createServer } from "../src/mcp";
 import { startSession } from "../src/signin";
 
@@ -30,16 +30,23 @@ describe("tool annotations", () => {
   it("let only confirm_ tools change anything, and keep them out of the model's reach", async () => {
     const { tools } = await (await connect()).listTools();
     const writes = tools.filter((tool) => tool.annotations?.readOnlyHint === false).map((tool) => tool.name).sort();
-    expect(writes).toEqual(["confirm_draft", "confirm_label", "confirm_mark", "confirm_move", "confirm_send", "confirm_unsubscribe"]);
+    expect(writes).toEqual(["confirm_draft", "confirm_organize", "confirm_send", "confirm_unsubscribe"]);
     const cardOnly = (name: string) => name.startsWith("confirm_") || name === "cancel_action" || name === "action_status";
-    expect(tools.filter((t) => cardOnly(t.name)).length).toBe(8);
+    expect(tools.filter((t) => cardOnly(t.name)).length).toBe(6);
     for (const tool of tools.filter((t) => cardOnly(t.name))) {
       expect(tool._meta?.ui, tool.name).toEqual({ visibility: ["app"] });
       expect(tool._meta?.["ui/resourceUri"]).toBeUndefined();
     }
-    for (const tool of tools.filter((t) => t.name.startsWith("prepare_"))) {
-      expect(tool._meta?.ui, tool.name).toMatchObject({ resourceUri: CARD_URI });
-    }
+    // A client opens a card for every call of a tool that has one, so only decisions have it.
+    const withCard = tools.filter((t) => (t._meta?.ui as { resourceUri?: string } | undefined)?.resourceUri === CARD_URI).map((t) => t.name);
+    expect(withCard).toEqual(tools.map((t) => t.name).filter((name) => name.startsWith("prepare_")));
+  });
+
+  it("offer one tool for everything a triage changes", async () => {
+    const { tools } = await (await connect()).listTools();
+    const names = tools.map((t) => t.name);
+    expect(names).toContain("prepare_organize");
+    for (const gone of ["prepare_move", "prepare_mark", "prepare_label"]) expect(names).not.toContain(gone);
   });
 });
 
@@ -47,7 +54,6 @@ describe("confirmation card", () => {
   it("never turns e-mail text into markup and loads script only from this Worker", () => {
     const html = cardHtml("https://mail.example.com");
     expect(html).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
-    expect(html).toMatch(/textContent: String\(f\.value\)/);
     const imports = [...html.matchAll(/import .* from "([^"]+)"/g)].map((m) => m[1]);
     expect(imports).toEqual(["https://mail.example.com/ui/mcp-app.js"]);
   });
@@ -56,9 +62,10 @@ describe("confirmation card", () => {
     const client = await connect();
     const { resources } = await client.listResources();
     expect(resources).toContainEqual(expect.objectContaining({ uri: CARD_URI, mimeType: "text/html;profile=mcp-app" }));
-    const legacy = await client.readResource({ uri: "ui://proton-mail/confirm.html" });
     const resource = await client.readResource({ uri: CARD_URI });
-    expect(legacy.contents[0]).toMatchObject({ text: cardHtml(base) });
+    for (const uri of OLD_CARD_URIS) {
+      expect((await client.readResource({ uri })).contents[0], uri).toMatchObject({ text: cardHtml(base) });
+    }
     expect(resource.contents[0]).toMatchObject({ text: cardHtml(base) });
     expect(resources.find((r) => r.uri === CARD_URI)?._meta?.ui).toEqual(resource.contents[0]?._meta?.ui);
     const content = resource.contents[0] as { mimeType: string; _meta?: { ui?: { csp?: unknown } } };

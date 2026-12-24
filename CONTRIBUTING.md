@@ -34,6 +34,7 @@ npm run build                    # wrangler dry run
 | `src/signin.ts`, `src/seal.ts` | The owner's sign-in and browser session |
 | `src/mcp.ts` | MCP tools and their schemas |
 | `src/card.ts` | The confirmation card (MCP app) |
+| `src/frame.ts` | The look every card shares and its connection to the chat |
 | `src/mailbox.ts` | `Mailbox` Durable Object: session, watcher, pending actions |
 | `src/proton/` | Proton protocol: API calls, keys, events, mail encryption |
 | `test/` | Tests and `fake-proton.ts`, the simulated Proton |

@@ -45,6 +45,7 @@ export type FakeAccount = {
   expireAccessOnce: boolean;
   breakAddressToken: boolean;
   expireOnRoute?: string;
+  failOnRoute?: string;
   // The event stream: deliver() adds a message and the event announcing it.
   eventsFailing: boolean;
   revoked: boolean;
@@ -208,6 +209,7 @@ export async function fakeAccount(email = OWNER): Promise<FakeAccount> {
         if (bearer === `Bearer ${tokens.access}`) tokens = { ...tokens, access: "expired" };
         return reply(401, { Code: 401, Error: "Invalid access token" });
       }
+      if (account.failOnRoute === route) return reply(422, { Code: 2500, Error: "Not now" });
       if (route === "DELETE /core/v4/auth") return reply(200, {});
       if (route === "GET /core/v4/users") return reply(200, { User: userRecord });
       if (route === "GET /core/v4/addresses") {

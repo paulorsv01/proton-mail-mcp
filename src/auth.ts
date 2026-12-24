@@ -1,7 +1,7 @@
-import { actionLabel, MAIL_ICON, REVIEW_STYLE } from "./review";
 import { AuthorizationError, CimdFetchError, type ConsentDescription, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { renderSVG } from "uqr";
-import { APP_SCRIPT_PATH } from "./card";
+import { CARD_STYLE, LOOK } from "./card";
+import { APP_SCRIPT_PATH, frameStyle } from "./frame";
 import { iconResponse } from "./icons";
 import type { ActionPreview } from "./mailbox";
 import { type AuthProps, mailbox } from "./mcp";
@@ -40,35 +40,22 @@ function checkRedirect(redirectUri: string): { allowed: boolean; host: string; i
 
 const escape = (value: string) => value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 
-function page(status: number, body: string, headers = new Headers()): Response {
+const PLAIN_STYLE = `
+body{font:15px/1.45 system-ui,sans-serif;max-width:36rem;margin:2rem auto;padding:0 1rem;color:light-dark(#141413,#faf9f5);background:light-dark(#fff,#171716)}
+svg{width:16rem;height:16rem}
+h1{font-size:1.25rem;margin:0 0 .75rem}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:1rem}
+button{font:inherit;padding:8px 16px;border-radius:8px;cursor:pointer;border:1px solid light-dark(#bbb,#555);background:transparent;color:inherit}
+button.primary{border:none;font-weight:600;background:light-dark(#141413,#faf9f5);color:light-dark(#fff,#141413)}
+`;
+
+function page(status: number, body: string, headers = new Headers(), style = PLAIN_STYLE): Response {
   headers.set("Content-Type", "text/html; charset=utf-8");
   headers.set("Cache-Control", "no-store");
   headers.set("Content-Security-Policy", "frame-ancestors 'none'");
   return new Response(
     `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="color-scheme" content="light dark">
-<style>
-:root{color-scheme:light dark}
-body{font:15px/1.45 system-ui,sans-serif;max-width:36rem;margin:2rem auto;padding:0 1rem;color:light-dark(#141413,#faf9f5);background:light-dark(#fff,#171716)}
-svg{width:16rem;height:16rem}
-h1{font-size:1.25rem;margin:0 0 .75rem}
-dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 12px;margin:0 0 1rem}
-dt{color:light-dark(#555,#bbb)}
-dd{margin:0;overflow-wrap:anywhere}
-dd.long{grid-column:1/-1;white-space:pre-wrap;padding:10px 12px;background:light-dark(#f5f4ed,#262624);border-radius:8px}
-ul.items{list-style:none;padding:0;margin:0 0 1rem;border:1px solid light-dark(#ddd,#333);border-radius:8px}
-ul.items li{padding:8px 12px;border-top:1px solid light-dark(#eee,#2c2c2a)}
-ul.items li:first-child{border-top:none}
-ul.items label{display:flex;gap:10px;align-items:flex-start;cursor:pointer}
-.meta{color:light-dark(#555,#aaa);font-size:.875rem}
-input[type=password],input[type=text],textarea{font:inherit;width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid light-dark(#ccc,#444);background:light-dark(#faf9f5,#262624);color:inherit}
-textarea{min-height:140px;resize:vertical}
-.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:1rem}
-button{font:inherit;padding:8px 16px;border-radius:8px;cursor:pointer;border:1px solid light-dark(#bbb,#555);background:transparent;color:inherit}
-button.primary{border:none;font-weight:600;background:light-dark(#141413,#faf9f5);color:light-dark(#fff,#141413)}
-.status{padding:10px 12px;border-radius:8px;background:light-dark(#f5f4ed,#262624)}
-.status.ok{background:light-dark(#e9f1dc,#1b4614);color:light-dark(#265b19,#7ab948)}
-.status.err{background:light-dark(#f7ecec,#602a28);color:light-dark(#7f2c28,#ee8884)}
-</style>${body}`,
+<style>:root{color-scheme:light dark}${style}</style>${body}`,
     { status, headers },
   );
 }
@@ -133,98 +120,97 @@ async function authorize(request: Request, env: AuthEnv): Promise<Response> {
   return new Response(null, { status: 302, headers: approved.headers });
 }
 
-// ---- Web confirmation page for CLI clients without MCP App cards (/confirm/<id>) ----
+// ---- Web confirmation page for clients that show no card (/confirm/<id>) ----
 
-function reviewPage(status: number, body: string): Response {
-  return page(status, `<style>
-    body { background:light-dark(#f6f6fb,#181720); max-width:40rem; padding:0 10px; margin:clamp(12px,6vw,64px) auto }
-    ${REVIEW_STYLE}
-    .review { box-shadow:0 8px 32px #1912380a }
+const REVIEW_STYLE = `
+body { max-width:40rem; margin:clamp(12px,6vw,64px) auto; padding:0 10px; background:light-dark(#faf9f5,#262624) }
+${frameStyle(LOOK)}${CARD_STYLE}
+.card form { display:contents }
+`;
 
-  </style><main class="review" lang="en">
-    <header><div class="brand">${MAIL_ICON}Proton Mail</div><span class="meta">Owner review</span></header>
-    ${body}
-  </main>`);
+type Shown = { title: string; detail?: string; pill?: string; body?: string };
+
+function reviewPage(status: number, { title, detail = "", pill = "", body = "" }: Shown): Response {
+  return page(status, `<title>${escape(title)}</title><main class="card" lang="en">
+<header><span class="icon">${LOOK.icon}</span><div class="names"><h1>${escape(title)}</h1><p>${escape(detail)}</p></div><span class="pill">${escape(pill)}</span></header>
+${body}</main>`, undefined, REVIEW_STYLE);
 }
 
-function renderConfirmPage(preview: ActionPreview, csrf: string): string {
-  const title = escape(preview.title);
-  if (preview.status !== "pending") {
-    const cls = preview.status === "done" ? "ok" : preview.status === "failed" ? "err" : "";
-    const msg = preview.result || (preview.status === "expired" ? "This action expired. Ask your assistant to prepare it again." : preview.status);
-    return `<title>${title}</title><h1>${title}</h1><div class="status ${cls}">${escape(msg)}</div>`;
-  }
-  const fieldsHtml = preview.fields
-    .filter((f) => !(preview.editable && (f.label === "Subject" || f.label === "Message")))
-    .map((f) => `<dt>${escape(f.label)}</dt><dd class="${f.long ? "long" : ""}">${escape(f.value)}</dd>`)
-    .join("");
-  const editorHtml = preview.editable && preview.draft
-    ? `<div class="editor"><label>Subject<input type="text" name="subject" maxlength="300" value="${escape(preview.draft.subject)}"></label>
-       <label>Message<textarea name="body" maxlength="50000" required>${escape(preview.draft.body)}</textarea></label></div>`
+const ENDED: Record<string, string> = {
+  executing: "Still working. Reload this page in a moment.",
+  cancelled: "Cancelled. Nothing was changed.",
+  replaced: "A newer card replaced this one. Nothing was changed.",
+  expired: "Expired. Ask your assistant to prepare it again.",
+};
+
+function ended(status: number, preview: ActionPreview): Response {
+  const tone = preview.status === "done" ? "success" : preview.status === "failed" ? "danger" : "";
+  return reviewPage(status, {
+    title: preview.title,
+    body: `<div class="notice" data-tone="${tone}">${escape(ENDED[preview.status] ?? preview.result)}</div>`,
+  });
+}
+
+function reviewForm(preview: ActionPreview, csrf: string): string {
+  const fields = preview.fields.map((f) => `<dt>${escape(f.label)}</dt><dd>${escape(f.value)}</dd>`).join("");
+  const editor = preview.draft
+    ? `<div class="editor"><label>Subject<input name="subject" maxlength="300" value="${escape(preview.draft.subject)}"></label>
+<label>Message<textarea name="body" rows="6" maxlength="50000" required>\n${escape(preview.draft.body)}</textarea></label></div>`
     : "";
-  const itemsHtml = preview.items.length
-    ? `<ul class="items">${preview.items
-        .map(
-          (item) => `<li><label><input type="checkbox" name="ids" value="${escape(item.id)}" checked><div><strong>${escape(item.from || item.domain || "Unknown sender")}</strong><div class="meta">${escape(item.subject)}</div></div></label></li>`,
-        )
-        .join("")}</ul>`
-    : "";
-  const saveDraftBtn = preview.canSaveDraft ? `<button name="decision" value="save_draft">Save draft</button>` : "";
-  const mins = Math.max(1, Math.ceil((preview.expiresAt - Date.now()) / 60_000));
-  return `<title>${title}</title>
-<div><h1>${title}</h1>${preview.kind === "draft" ? '<p class="caption">Saves to Drafts without sending.</p>' : ""}</div>
-${fieldsHtml ? `<dl>${fieldsHtml}</dl>` : ""}
+  const changes = preview.changes.map((change, i) => `<ul><li class="change"><div><b>${escape(change.title)}</b><small>${change.items.length} ${change.noun}${change.items.length === 1 ? "" : "s"}. Only what stays ticked changes.</small></div></li>${change.items
+    .map((item) => `<li class="item"><label><input type="checkbox" name="keep" value="${i}:${escape(item.id)}" checked><b>${escape(item.from || item.domain || "Unknown sender")}</b><small>${escape(item.subject)}</small></label></li>`)
+    .join("")}</ul>`).join("");
+  return `<dl>${fields}</dl>
 <form method="post">
-  <input type="hidden" name="csrf" value="${escape(csrf)}">
-  ${editorHtml}
-  ${preview.items.length ? '<p class="caption">Only checked items will change.</p>' : ""}
-  ${itemsHtml}
-  <p class="meta">Expires in ${mins} min.</p>
-  <div class="actions">
-    <button class="cancel" name="decision" value="cancel" formnovalidate>Cancel</button>
-    ${saveDraftBtn}
-    <button class="primary" name="decision" value="confirm">${actionLabel(preview.kind, preview.fields.some((f) => f.label === "Scheduled"))}</button>
-  </div>
+<input type="hidden" name="csrf" value="${escape(csrf)}">
+${editor}${changes && `<div class="changes">${changes}</div>`}
+<div class="actions">
+<button class="button quiet" name="decision" value="cancel" formnovalidate>Cancel</button>
+${preview.canSaveDraft ? '<button class="button" name="decision" value="save_draft">Save draft</button>' : ""}
+<button class="button primary" name="decision" value="confirm">${escape(preview.actionLabel)}</button>
+</div>
 </form>`;
 }
+
+const UNKNOWN: Shown = { title: "Unknown action", detail: "This link does not exist or its action expired." };
 
 async function confirmWeb(request: Request, env: Env, actionId: string): Promise<Response> {
   if (!(await signedIn(request, env))) return askToSignIn(request, env);
   if (request.method === "GET") {
     const preview = await mailbox().actionPreview(actionId);
-    if (!preview) return reviewPage(404, "<title>Not found</title><h1>Unknown action</h1><p>This confirmation link does not exist or already expired.</p>");
-    return reviewPage(200, renderConfirmPage(preview, await seal("form", actionId, FORM_MS)));
+    if (!preview) return reviewPage(404, UNKNOWN);
+    if (preview.status !== "pending") return ended(200, preview);
+    return reviewPage(200, {
+      title: preview.title,
+      detail: preview.ask,
+      pill: `${Math.max(1, Math.ceil((preview.expiresAt - Date.now()) / 60_000))} min to answer`,
+      body: reviewForm(preview, await seal("form", actionId, FORM_MS)),
+    });
   }
 
   if (request.method !== "POST") return new Response(null, { status: 405 });
   const form = await request.formData();
   // Only a page this Worker made for this action may confirm it.
   if ((await unseal("form", String(form.get("csrf") ?? ""))) !== actionId) {
-    return reviewPage(403, "<p>This page expired. Reload it and try again.</p>");
+    return reviewPage(403, { title: "This page expired", detail: "Reload it and try again." });
   }
 
   const decision = String(form.get("decision") ?? "");
-  if (decision === "cancel") {
-    const out = await mailbox().cancelByOwner(actionId);
-    return reviewPage(200, `<title>Cancelled</title><h1>Action cancelled</h1><div class="status ${out.ok ? "" : "err"}">${escape(out.ok ? out.value : out.error)}</div>`);
-  }
-  if (decision !== "confirm" && decision !== "save_draft") return reviewPage(400, "<p>Unknown decision.</p>");
-
+  if (decision !== "cancel" && decision !== "confirm" && decision !== "save_draft") return reviewPage(400, { title: "Unknown answer" });
   const preview = await mailbox().actionPreview(actionId);
-  if (!preview) return reviewPage(404, "<p>Unknown action.</p>");
-  const ids = preview.items.length ? form.getAll("ids").map(String).filter(Boolean) : undefined;
-  const subject = preview.editable && form.has("subject") ? String(form.get("subject") ?? "") : undefined;
-  const body = preview.editable && form.has("body") ? String(form.get("body") ?? "") : undefined;
-  const out = await mailbox().confirmByOwner(actionId, {
-    ids: ids && ids.length < preview.items.length ? ids : ids?.length === 0 ? [] : undefined,
-    subject,
-    body,
+  if (!preview) return reviewPage(404, UNKNOWN);
+  const ticked = form.getAll("keep").map(String);
+  const out = decision === "cancel" ? await mailbox().cancelByOwner(actionId) : await mailbox().confirmByOwner(actionId, {
+    keep: preview.changes.length
+      ? preview.changes.map((change, i) => change.items.map((item) => item.id).filter((id) => ticked.includes(`${i}:${id}`)))
+      : undefined,
+    subject: form.has("subject") ? String(form.get("subject")) : undefined,
+    body: form.has("body") ? String(form.get("body")) : undefined,
     saveAsDraft: decision === "save_draft",
   });
-  return reviewPage(
-    out.ok ? 200 : 400,
-    `<title>${escape(preview.title)}</title><h1>${escape(preview.title)}</h1><div class="status ${out.ok ? "ok" : "err"}">${escape(out.ok ? out.value : out.error)}</div>`,
-  );
+  // What the server refused leaves the action as it was, so say why.
+  if (!out.ok) return ended(400, { ...preview, status: "failed", result: out.error });
+  return ended(200, { ...preview, status: decision === "cancel" ? "cancelled" : "done", result: out.value });
 }
 
 // ---- Proton sign-in: closed unless the owner opens it ----

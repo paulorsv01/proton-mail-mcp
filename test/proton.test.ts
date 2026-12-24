@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { evictDurableObject, reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { decrypt, readKey, readMessage, decryptSessionKeys } from "openpgp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Mailbox } from "../src/mailbox";
@@ -131,15 +131,16 @@ describe("Proton session through the Mailbox", () => {
     const prepared = await owner().prepareReply(MSG_ID, "Recebido, obrigado.", true);
     if (!prepared.ok) throw new Error(prepared.error);
     const fields = Object.fromEntries(prepared.value.fields.map((f) => [f.label, f.value]));
+    expect(prepared.value).toMatchObject({ title: "Reply to faturas@example.com and 1 more", ask: "Send it?" });
     expect(fields.To).toBe("faturas@example.com");
     expect(fields.Cc).toBe("friend@proton.me");
-    expect(fields.Subject).toBe("Re: Fatura de novembro");
+    expect(prepared.value.draft?.subject).toBe("Re: Fatura de novembro");
     expect(account.sent.draft).toBeUndefined();
 
     const wrong = await owner().confirm(prepared.value.actionId, "send", "x".repeat(43));
     expect(wrong.ok).toBe(false);
     const sent = await owner().confirm(prepared.value.actionId, "send", prepared.value.nonce);
-    expect(sent).toEqual({ ok: true, value: "Sent to 2 recipient(s)." });
+    expect(sent).toEqual({ ok: true, value: "sent" });
     const again = await owner().confirm(prepared.value.actionId, "send", prepared.value.nonce);
     expect(again).toEqual({ ok: false, error: "This action was already confirmed." });
 
@@ -175,11 +176,11 @@ describe("Proton session through the Mailbox", () => {
   it("moves to trash and marks read only after the click", async () => {
     const account = await fakeAccount();
     await enroll(account);
-    const move = await owner().prepareMove("messages", [MSG_ID], "trash");
+    const move = await owner().prepareOrganize([{ message_ids: [MSG_ID], move_to: "trash" }]);
     if (!move.ok) throw new Error(move.error);
     expect(account.requests.some((r) => r.path === "/mail/v4/messages/label")).toBe(false);
-    expect(await owner().confirm(move.value.actionId, "mark", move.value.nonce)).toEqual({ ok: false, error: "This confirmation does not belong to this action." });
-    expect(await owner().confirm(move.value.actionId, "move", move.value.nonce)).toEqual({ ok: true, value: "1 message(s) moved to Trash." });
+    expect(await owner().confirm(move.value.actionId, "send", move.value.nonce)).toEqual({ ok: false, error: "This confirmation does not belong to this action." });
+    expect(await owner().confirm(move.value.actionId, "organize", move.value.nonce)).toEqual({ ok: true, value: "moved to Trash" });
     const label = account.requests.find((r) => r.path === "/mail/v4/messages/label");
     expect(label?.body).toEqual({ LabelID: "3", IDs: [MSG_ID] });
   });
@@ -219,7 +220,7 @@ describe("through the MCP tools the clients call", () => {
     expect(account.sent.packages).toBeUndefined();
 
     const sent = await call("confirm_send", { actionId, nonce });
-    expect(sent.content[0]!.text).toBe("Sent to 1 recipient(s).");
+    expect(sent.content[0]!.text).toBe("sent");
     expect(account.sent.packages).toHaveLength(1);
   });
 
@@ -232,16 +233,16 @@ describe("through the MCP tools the clients call", () => {
     const code = draft._meta?.["proton-mail/nonce"] as string;
     expect(code).toEqual(expect.any(String));
     expect(draft.structuredContent).toMatchObject({
-      kind: "draft", confirmTool: "confirm_draft", draft: { subject: "Idea", body: "Preview" },
+      title: "Draft to friend@example.com", confirmTool: "confirm_draft", draft: { subject: "Idea", body: "Preview" },
     });
     expect(draft.content[0]!.text).toContain(new URL("/confirm/" + id, env.MCP_RESOURCE).href);
     expect(JSON.stringify([draft.content, draft.structuredContent])).not.toContain(code);
     const status = async () => JSON.parse((await call("action_status", { actionId: id })).content[0]!.text);
-    expect(await status()).toEqual({ status: "pending", result: expect.any(String), expiresAt: draft.structuredContent?.expiresAt });
+    expect(await status()).toEqual({ status: "pending", result: "" });
     expect((await call("confirm_draft", { actionId: id })).isError).toBe(true);
     expect(account.sent.drafts).toBeUndefined();
     const saved = await call("confirm_draft", { actionId: id, nonce: code });
-    expect(saved.content[0]!.text).toBe("Draft saved in Proton's Drafts folder.");
+    expect(saved.content[0]!.text).toBe("saved to Drafts, not sent");
     expect(await status()).toMatchObject({ status: "done", result: saved.content[0]!.text });
     expect(account.sent.drafts).toBe(1);
     expect(account.sent.packages).toBeUndefined();
@@ -319,21 +320,21 @@ describe("connecting a client", () => {
       const resource = await client.readResource({ uri: CARD_URI });
       expect(resource.contents[0]).toMatchObject({ mimeType: "text/html;profile=mcp-app", text: expect.stringContaining("app.ontoolresult") });
       const draft = await client.callTool({ name: "prepare_draft", arguments: { body: "Test preview", to: ["team@example.com"] } });
-      expect(draft.structuredContent).toMatchObject({ kind: "draft", actionLabel: "Save draft" });
+      expect(draft.structuredContent).toMatchObject({ confirmTool: "confirm_draft", actionLabel: "Save draft" });
       const { actionId } = draft.structuredContent as { actionId: string };
       const url = new URL("/confirm/" + actionId, env.MCP_RESOURCE).href;
       expect(draft.content[0]).toMatchObject({ text: expect.stringContaining(`[Review in browser](${url})`) });
       const cookie = await signedInCookie();
       const preview = await (await exports.default.fetch(url, { headers: { Cookie: cookie } })).text();
       expect(preview).toContain('value="confirm">Save draft</button>');
-      expect(preview).not.toContain("Send now");
+      expect(preview).not.toContain("Send it?");
       expect(account.sent.draft).toBeUndefined();
       const csrf = /name="csrf" value="([^"]+)"/.exec(preview)![1]!;
       const saved = await exports.default.fetch(url, {
         method: "POST", headers: { Cookie: cookie }, body: new URLSearchParams({ csrf, decision: "confirm" }),
       });
       expect(saved.status).toBe(200);
-      expect(await saved.text()).toContain("Draft saved in Proton&#39;s Drafts folder.");
+      expect(await saved.text()).toContain("saved to Drafts, not sent");
       expect(account.sent.drafts).toBe(1);
       expect(account.sent.packages).toBeUndefined();
     } finally {
@@ -408,8 +409,32 @@ describe("web confirmation page (/confirm/<id>) for CLI clients", () => {
       body: new URLSearchParams({ csrf, decision: "confirm", subject: "Assunto editado", body: "Corpo editado" }),
     });
     expect(confirmed.status).toBe(200);
-    expect(await confirmed.text()).toContain("Sent to 1 recipient(s).");
+    expect(await confirmed.text()).toContain(">sent<");
     expect((account.sent.draft as { Message: { Subject: string } }).Message.Subject).toBe("Assunto editado");
+  });
+});
+
+describe("web confirmation page for a triage", () => {
+  it("changes only what stays ticked", async () => {
+    const { exports } = await import("cloudflare:workers");
+    const account = await fakeAccount();
+    await enroll(account);
+    const prepared = await owner().prepareOrganize([
+      { message_ids: [MSG_ID, ALIAS_MSG_ID], move_to: "archive" },
+      { message_ids: [MSG_ID], mark: "starred" },
+    ]);
+    if (!prepared.ok) throw new Error(prepared.error);
+    const url = new URL(`/confirm/${prepared.value.actionId}`, env.MCP_RESOURCE).href;
+    const headers = { Cookie: await signedInCookie() };
+    const html = await (await exports.default.fetch(url, { headers })).text();
+    const csrf = /name="csrf" value="([^"]+)"/.exec(html)![1]!;
+    expect([...html.matchAll(/name="keep" value="([^"]+)"/g)].map((m) => m[1])).toEqual([`0:${MSG_ID}`, `0:${ALIAS_MSG_ID}`, `1:${MSG_ID}`]);
+    const body = new URLSearchParams([["csrf", csrf], ["decision", "confirm"], ["keep", `0:${ALIAS_MSG_ID}`], ["keep", `1:${MSG_ID}`]]);
+    const done = await exports.default.fetch(url, { method: "POST", headers, body });
+    expect(await done.text()).toContain("1 message archived; 1 message starred");
+    const again = await exports.default.fetch(url, { method: "POST", headers, body });
+    expect(again.status).toBe(400);
+    expect(await again.text()).toContain("already confirmed");
   });
 });
 
@@ -471,7 +496,7 @@ describe("sending when the token expires halfway", () => {
     const p = await owner().prepareNew({ to: ["friend@proton.me"], cc: [], bcc: [], subject: "Oi", body: "Teste" });
     if (!p.ok) throw new Error(p.error);
     account.expireOnRoute = "GET /mail/v4/settings";
-    expect(await owner().confirm(p.value.actionId, "send", p.value.nonce)).toEqual({ ok: true, value: "Sent to 1 recipient(s)." });
+    expect(await owner().confirm(p.value.actionId, "send", p.value.nonce)).toEqual({ ok: true, value: "sent" });
     expect(account.sent.drafts).toBe(1);
   });
 });
@@ -501,7 +526,7 @@ describe("folders, labels, stars, threads, forwarding, attachments, contacts, al
     return { call, confirm };
   }
 
-  it("lists folders and labels with counts, moves a thread to a folder (with optional mark_read) and labels a message", async () => {
+  it("lists folders and labels with counts, moves a thread to a folder and marks it read, and labels a message", async () => {
     const account = await fakeAccount();
     await enroll(account);
     const { call, confirm } = await tools();
@@ -510,18 +535,24 @@ describe("folders, labels, stars, threads, forwarding, attachments, contacts, al
     expect(overview.folders).toEqual([{ id: "folder-faturas", name: "Faturas", path: "Faturas", kind: "folder", unread: 1, total: 3 }]);
     expect(overview.labels).toEqual([{ id: "label-urgente", name: "Urgente", path: "Urgente", kind: "label", unread: 2, total: 2 }]);
 
-    const moved = await confirm(await call("prepare_move", { thread_ids: [THREAD_ID], target: "folder-faturas", mark_read: true }));
-    expect(moved.content[0]!.text).toBe("1 thread(s) moved to Faturas and marked read.");
+    const moved = await confirm(await call("prepare_organize", { changes: [{ thread_ids: [THREAD_ID], move_to: "folder-faturas", mark: "read" }] }));
+    expect(moved.content[0]!.text).toBe("moved to Faturas, marked as read");
     expect(account.requests.find((r) => r.path === "/mail/v4/conversations/label")?.body).toEqual({ LabelID: "folder-faturas", IDs: [THREAD_ID] });
     expect(account.requests.find((r) => r.path === "/mail/v4/conversations/read")?.body).toEqual({ IDs: [THREAD_ID] });
 
-    const labelled = await confirm(await call("prepare_label", { message_ids: [MSG_ID], label_id: "label-urgente", action: "add" }));
-    expect(labelled.content[0]!.text).toBe("1 message(s) labelled Urgente.");
+    const labelled = await confirm(await call("prepare_organize", { changes: [{ message_ids: [MSG_ID], add_label: "label-urgente" }] }));
+    expect(labelled.content[0]!.text).toBe("labelled Urgente");
 
-    const unknown = await call("prepare_move", { message_ids: [MSG_ID], target: "label-urgente" });
-    expect(unknown.isError).toBe(true);
-    const both = await call("prepare_mark", { message_ids: [MSG_ID], thread_ids: [THREAD_ID], state: "read" });
-    expect(both.isError).toBe(true);
+    for (const [change, reason] of [
+      [{ message_ids: [MSG_ID], move_to: "label-urgente" }, "Unknown folder"],
+      [{ message_ids: [MSG_ID], add_label: "folder-faturas" }, "Unknown label"],
+      [{ message_ids: [MSG_ID], thread_ids: [THREAD_ID], mark: "read" }, "either message_ids or thread_ids"],
+      [{ message_ids: [MSG_ID] }, "needs move_to, mark"],
+    ] as const) {
+      const refused = await call("prepare_organize", { changes: [change] });
+      expect(refused.isError).toBe(true);
+      expect(refused.content[0]!.text).toContain(reason);
+    }
   });
 
   it("searches conversations and filters by has_attachments", async () => {
@@ -549,11 +580,11 @@ describe("folders, labels, stars, threads, forwarding, attachments, contacts, al
     const account = await fakeAccount();
     await enroll(account);
     const { call, confirm } = await tools();
-    await confirm(await call("prepare_mark", { message_ids: [MSG_ID], state: "starred" }));
+    await confirm(await call("prepare_organize", { changes: [{ message_ids: [MSG_ID], mark: "starred" }] }));
     expect(account.requests.find((r) => r.path === "/mail/v4/messages/label")?.body).toEqual({ LabelID: "10", IDs: [MSG_ID] });
-    await confirm(await call("prepare_mark", { message_ids: [MSG_ID], state: "unstarred" }));
+    await confirm(await call("prepare_organize", { changes: [{ message_ids: [MSG_ID], mark: "unstarred" }] }));
     expect(account.requests.find((r) => r.path === "/mail/v4/messages/unlabel")?.body).toEqual({ LabelID: "10", IDs: [MSG_ID] });
-    await confirm(await call("prepare_mark", { thread_ids: [THREAD_ID], state: "unread" }));
+    await confirm(await call("prepare_organize", { changes: [{ thread_ids: [THREAD_ID], mark: "unread" }] }));
     expect(account.requests.find((r) => r.path === "/mail/v4/conversations/unread")?.body).toEqual({ LabelID: "5", IDs: [THREAD_ID] });
   });
 
@@ -568,7 +599,7 @@ describe("folders, labels, stars, threads, forwarding, attachments, contacts, al
     const reply = await call("prepare_reply", { message_id: ALIAS_MSG_ID, body: "Respondendo pelo alias." });
     const replyFields = Object.fromEntries((reply.structuredContent!.fields as { label: string; value: string }[]).map((f) => [f.label, f.value]));
     expect(replyFields.From).toBe("alias@proton.me");
-    expect((await confirm(reply)).content[0]!.text).toBe("Sent to 1 recipient(s).");
+    expect((await confirm(reply)).content[0]!.text).toBe("sent");
     expect((account.sent.draft as { Message: { AddressID: string; Sender: { Address: string } } }).Message).toMatchObject({
       AddressID: "addr-0",
       Sender: { Address: "alias@proton.me" },
@@ -587,9 +618,9 @@ describe("folders, labels, stars, threads, forwarding, attachments, contacts, al
     const fields = Object.fromEntries((withAtt.structuredContent!.fields as { label: string; value: string }[]).map((f) => [f.label, f.value]));
     expect(fields.From).toBe(account.email);
     expect(fields.Attachments).toBe("fatura.pdf (1 KB)");
-    expect(fields.Subject).toBe("Fwd: Fatura de novembro");
-    expect(fields.Message).toMatch(/^Olha isso\.\n\n------- Forwarded Message -------\nFrom: Loja <loja@example.com>/);
-    expect((await confirm(withAtt)).content[0]!.text).toBe("Sent to 2 recipient(s).");
+    expect(withAtt.structuredContent?.draft).toMatchObject({ subject: "Fwd: Fatura de novembro" });
+    expect((withAtt.structuredContent?.draft as { body: string }).body).toMatch(/^Olha isso\.\n\n------- Forwarded Message -------\nFrom: Loja <loja@example.com>/);
+    expect((await confirm(withAtt)).content[0]!.text).toBe("sent");
 
     const draft = account.sent.draft as { Message: { Sender: { Address: string } }; ParentID: string; Action: number; AttachmentKeyPackets?: Record<string, string> };
     expect(draft).toMatchObject({ ParentID: MSG_ID, Action: 2, Message: { Sender: { Address: account.email } } });
@@ -616,7 +647,7 @@ describe("folders, labels, stars, threads, forwarding, attachments, contacts, al
     const futureIso = new Date(Date.now() + 3600_000).toISOString();
     const sched = await call("prepare_send", { to: ["friend@proton.me"], subject: "Amanhã", body: "Agendado.", send_at: futureIso });
     const schedResult = await confirm(sched);
-    expect(schedResult.content[0]!.text).toContain("Scheduled for ");
+    expect(schedResult.content[0]!.text).toBe(`scheduled for ${futureIso.slice(0, 16).replace("T", " ")} UTC`);
     expect(account.sent.deliveryTime).toBe(Math.floor(Date.parse(futureIso) / 1000));
 
     // Past send_at is refused.
@@ -625,7 +656,7 @@ describe("folders, labels, stars, threads, forwarding, attachments, contacts, al
 
     // Update an existing draft.
     const upd = await call("prepare_update_draft", { message_id: EXISTING_DRAFT_ID, body: "Texto atualizado." });
-    expect((await confirm(upd)).content[0]!.text).toBe("Draft updated in Proton's Drafts folder.");
+    expect((await confirm(upd)).content[0]!.text).toBe("updated in Drafts, not sent");
     expect(account.requests.some((r) => r.method === "PUT" && r.path === `/mail/v4/messages/${EXISTING_DRAFT_ID}`)).toBe(true);
 
     // Refuses updating a non-draft.
@@ -635,7 +666,7 @@ describe("folders, labels, stars, threads, forwarding, attachments, contacts, al
     const sendExisting = await call("prepare_send_draft", { message_id: EXISTING_DRAFT_ID });
     const sendFields = Object.fromEntries((sendExisting.structuredContent!.fields as { label: string; value: string }[]).map((f) => [f.label, f.value]));
     expect(sendFields.Attachments).toBe("fatura.pdf (1 KB)");
-    expect((await confirm(sendExisting, { body: "Editado no cartão." })).content[0]!.text).toBe("Sent to 1 recipient(s).");
+    expect((await confirm(sendExisting, { body: "Editado no cartão." })).content[0]!.text).toBe("sent");
     expect(account.sent.sentId).toBe(EXISTING_DRAFT_ID);
   });
 
@@ -649,7 +680,7 @@ describe("folders, labels, stars, threads, forwarding, attachments, contacts, al
 
     const oneClick = await call("prepare_unsubscribe", { message_id: NEWS_ONECLICK_ID });
     expect(account.unsubscribed).toEqual([]);
-    expect((await confirm(oneClick)).content[0]!.text).toContain("one-click");
+    expect((await confirm(oneClick)).content[0]!.text).toBe("unsubscribed");
     expect(account.unsubscribed).toContain(NEWS_ONECLICK_ID);
 
     const mailto = await call("prepare_unsubscribe", { message_id: NEWS_MAILTO_ID });
@@ -786,9 +817,11 @@ describe("the confirmation card's choices", () => {
   it("titles the card with the whole action and lists every message from one request", async () => {
     const { account, call } = await setUp();
     const before = account.requests.length;
-    const prepared = await call("prepare_move", { message_ids: [MSG_ID, SECOND], target: "archive" });
-    expect(prepared.structuredContent?.title).toBe("Move 2 messages to Archive");
-    expect(prepared.structuredContent?.items).toEqual([
+    const prepared = await call("prepare_organize", { changes: [{ message_ids: [MSG_ID, SECOND], move_to: "archive", mark: "read" }] });
+    expect(prepared.structuredContent).toMatchObject({ title: "2 messages", ask: "Make this change?", actionLabel: "Archive" });
+    const [change] = prepared.structuredContent?.changes as { title: string; items: unknown[] }[];
+    expect(change!.title).toBe("Archive, mark as read");
+    expect(change!.items).toEqual([
       { id: MSG_ID, from: "Loja", domain: "example.com", subject: "Fatura de novembro", date: new Date(1_795_000_000_000).toISOString() },
       { id: SECOND, from: "ofertas@loja.example", domain: "loja.example", subject: "Promoção", date: new Date(1_795_000_100_000).toISOString() },
     ]);
@@ -796,36 +829,119 @@ describe("the confirmation card's choices", () => {
     expect(lookups.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /mail/v4/messages"]);
   });
 
-  it("runs only on the items the owner kept ticked, including combined move + mark_read", async () => {
+  it("runs only on the items the owner kept ticked", async () => {
     const { account, call, keys } = await setUp();
-    const prepared = await call("prepare_move", { message_ids: [MSG_ID, SECOND], target: "archive", mark_read: true });
-    const outsider = await call("confirm_move", { ...keys(prepared), ids: [SECOND, THREAD_ID] });
-    expect(outsider.isError).toBe(true);
+    const prepared = await call("prepare_organize", { changes: [
+      { message_ids: [MSG_ID, SECOND], move_to: "archive", mark: "read" },
+      { message_ids: [MSG_ID], add_label: "label-urgente" },
+    ] });
+    for (const keep of [[[SECOND, THREAD_ID], []], [[], []], [[SECOND]], [[], [SECOND]]]) {
+      expect((await call("confirm_organize", { ...keys(prepared), keep })).isError).toBe(true);
+    }
     expect(account.requests.some((r) => r.path === "/mail/v4/messages/label")).toBe(false);
-    const done = await call("confirm_move", { ...keys(prepared), ids: [SECOND] });
-    expect(done.content[0]!.text).toBe("1 message(s) moved to Archive and marked read.");
-    expect(account.requests.find((r) => r.path === "/mail/v4/messages/label")?.body).toEqual({ LabelID: "6", IDs: [SECOND] });
-    expect(account.requests.find((r) => r.path === "/mail/v4/messages/read")?.body).toEqual({ IDs: [SECOND] });
+    const done = await call("confirm_organize", { ...keys(prepared), keep: [[SECOND], []] });
+    expect(done.content[0]!.text).toBe("1 message archived and marked as read");
+    expect(account.requests.filter((r) => /messages\/(label|read)$/.test(r.path)).map((r) => r.body)).toEqual([
+      { LabelID: "6", IDs: [SECOND] }, { IDs: [SECOND] },
+    ]);
+  });
+
+  it("puts a whole triage on one card and runs its changes in order", async () => {
+    const { account, call, keys } = await setUp();
+    const prepared = await call("prepare_organize", { changes: [
+      { message_ids: [MSG_ID, SECOND], move_to: "archive", mark: "read" },
+      { message_ids: [MSG_ID], add_label: "label-urgente" },
+      { thread_ids: [THREAD_ID], mark: "starred" },
+    ] });
+    expect(prepared.structuredContent).toMatchObject({ title: "2 messages and 1 thread", ask: "Make these 3 changes?", actionLabel: "Apply changes" });
+    const done = await call("confirm_organize", keys(prepared));
+    expect(done.content[0]!.text).toBe("2 messages archived and marked as read; 1 message labelled Urgente; 1 thread starred");
+    expect(account.requests.filter((r) => r.method === "PUT" && r.path.startsWith("/mail/")).map((r) => r.path.slice(9))).toEqual([
+      "messages/label", "messages/read", "messages/label", "conversations/label",
+    ]);
+    expect((await call("confirm_organize", keys(prepared))).content[0]!.text).toBe("This action was already confirmed.");
+  });
+
+  it("says what was done and what was not when a change fails halfway", async () => {
+    const { account, call, keys } = await setUp();
+    const prepared = await call("prepare_organize", { changes: [
+      { message_ids: [MSG_ID, SECOND], move_to: "archive", mark: "read" },
+      { message_ids: [MSG_ID], mark: "starred" },
+    ] });
+    account.failOnRoute = "PUT /mail/v4/messages/read";
+    const failed = await call("confirm_organize", keys(prepared));
+    expect(failed.isError).toBe(true);
+    expect(failed.content[0]!.text).toMatch(/^Done: 2 messages archived\. Not done: 2 messages marked as read; 1 message starred\. Proton refused/);
+    const status = JSON.parse((await call("action_status", { actionId: keys(prepared).actionId })).content[0]!.text);
+    expect(status).toEqual({ status: "failed", result: failed.content[0]!.text });
+  });
+
+  it("shows the same treatment of many messages as one change, and writes it in batches", async () => {
+    const { account, call, keys } = await setUp();
+    const ids = Array.from({ length: 60 }, (_, i) => `message-number-${i}`);
+    const change = { message_ids: ids, move_to: "archive", mark: "read" };
+    const prepared = await call("prepare_organize", { changes: [change] });
+    expect(prepared.structuredContent).toMatchObject({ title: "60 messages", ask: "Make this change?", actionLabel: "Archive", changes: [{ title: "Archive, mark as read" }] });
+    expect((await call("confirm_organize", { ...keys(prepared), keep: [ids.slice(1)] })).content[0]!.text).toBe("59 messages archived and marked as read");
+    const archived = account.requests.filter((r) => r.path === "/mail/v4/messages/label").map((r) => (r.body as { IDs: string[] }).IDs);
+    expect(archived.map((batch) => batch.length)).toEqual([25, 25, 9]);
+    expect(archived.flat()).toEqual(ids.slice(1));
+
+    const second = await call("prepare_organize", { changes: [change] });
+    account.failOnRoute = "PUT /mail/v4/messages/read";
+    expect((await call("confirm_organize", keys(second))).content[0]!.text)
+      .toMatch(/^Done: 25 messages archived\. Not done: 25 messages marked as read; 35 messages archived and marked as read\. /);
+  });
+
+  it("goes on from the same step when the session expires halfway", async () => {
+    const { account, call, keys } = await setUp();
+    const prepared = await call("prepare_organize", { changes: [{ message_ids: [MSG_ID], move_to: "archive", mark: "read" }] });
+    account.expireOnRoute = "PUT /mail/v4/messages/read";
+    expect((await call("confirm_organize", keys(prepared))).content[0]!.text).toBe("archived, marked as read");
+    expect(account.requests.filter((r) => r.path === "/mail/v4/messages/label")).toHaveLength(1);
+  });
+
+  it("refuses more than one lookup can list", async () => {
+    const { call } = await setUp();
+    const ids = Array.from({ length: 125 }, (_, i) => `message-number-${i}`);
+    const changes = [0, 25, 50, 75, 100].map((from) => ({ message_ids: ids.slice(from, from + 25), mark: "read" }));
+    expect((await call("prepare_organize", { changes })).content[0]!.text).toContain("up to 100 messages");
+    expect((await call("prepare_organize", { changes: changes.slice(0, 4) })).structuredContent?.title).toBe("100 messages");
+  });
+
+  it("treats an action that an earlier version prepared as expired", async () => {
+    const { call, keys, status } = await setUp();
+    const prepared = await call("prepare_organize", { changes: [{ message_ids: [MSG_ID], mark: "read" }] });
+    const { actionId, nonce } = keys(prepared);
+    const old = { data: { scope: "messages", ids: [MSG_ID], mutations: [{ op: "read" }], summary: "marked read" }, meta: { title: "Mark 1 message as read", fields: [], items: [] } };
+    await runInDurableObject(owner(), (_: Mailbox, state) => {
+      state.storage.sql.exec("UPDATE pending_actions SET kind = 'mark', payload = ? WHERE id = ?", JSON.stringify(old), actionId);
+    });
+    await evictDurableObject(owner());
+    expect(await status(actionId)).toBe("expired");
+    expect((await owner().confirmByOwner(actionId))).toEqual({ ok: false, error: "The action expired. Ask to prepare it again." });
+    expect(await owner().actionPreview(actionId)).toMatchObject({ title: "Mark 1 message as read", status: "expired", changes: [] });
+    expect((await call("confirm_organize", { actionId, nonce })).isError).toBe(true);
+    expect(await status(crypto.randomUUID())).toBe("expired");
   });
 
   it("lets the owner edit subject/body on a send card or save it as a draft instead of sending", async () => {
     const { account, call, keys } = await setUp();
     const prepared = await call("prepare_send", { to: ["friend@proton.me"], subject: "Rascunho", body: "Antes" });
-    expect(prepared.structuredContent?.editable).toBe(true);
     expect(prepared.structuredContent?.canSaveDraft).toBe(true);
 
     const saved = await call("confirm_send", { ...keys(prepared), subject: "Novo assunto", body: "Depois", save_as_draft: true });
-    expect(saved.content[0]!.text).toBe("Draft saved in Proton's Drafts folder.");
+    expect(saved.content[0]!.text).toBe("saved to Drafts, not sent");
     expect(account.sent.packages).toBeUndefined();
     expect((account.sent.draft as { Message: { Subject: string } }).Message.Subject).toBe("Novo assunto");
   });
 
   it("does nothing once cancelled, and says so when the card loads again", async () => {
     const { account, call, keys, status } = await setUp();
-    const prepared = await call("prepare_mark", { message_ids: [MSG_ID], state: "read" });
+    const prepared = await call("prepare_organize", { changes: [{ message_ids: [MSG_ID], mark: "read" }] });
     expect(await status(keys(prepared).actionId)).toBe("pending");
     expect((await call("cancel_action", keys(prepared))).content[0]!.text).toBe("Cancelled. Nothing was changed.");
-    const late = await call("confirm_mark", keys(prepared));
+    const late = await call("confirm_organize", keys(prepared));
     expect(late.content[0]!.text).toBe("This action was cancelled.");
     expect(account.requests.some((r) => r.path === "/mail/v4/messages/read")).toBe(false);
     expect(await status(keys(prepared).actionId)).toBe("cancelled");
@@ -833,20 +949,20 @@ describe("the confirmation card's choices", () => {
 
   it("retires a card that a corrected one replaces", async () => {
     const { call, keys, status } = await setUp();
-    const first = await call("prepare_move", { message_ids: [MSG_ID], target: "trash" });
-    const second = await call("prepare_move", { message_ids: [MSG_ID], target: "archive", replaces: keys(first).actionId });
+    const first = await call("prepare_organize", { changes: [{ message_ids: [MSG_ID], move_to: "trash" }] });
+    const second = await call("prepare_organize", { changes: [{ message_ids: [MSG_ID], move_to: "archive" }], replaces: keys(first).actionId });
     expect(second.structuredContent?.replaces).toBe(keys(first).actionId);
-    expect((await call("confirm_move", keys(first))).content[0]!.text).toBe("This card was replaced by a newer one.");
-    expect((await call("confirm_move", keys(second))).isError).toBeFalsy();
+    expect((await call("confirm_organize", keys(first))).content[0]!.text).toBe("This card was replaced by a newer one.");
+    expect((await call("confirm_organize", keys(second))).isError).toBeFalsy();
     expect(await status(keys(first).actionId)).toBe("replaced");
     expect(await status(keys(second).actionId)).toBe("done");
   });
 
   it("refuses to narrow a send", async () => {
     const { account, call, keys } = await setUp();
-    const prepared = await call("prepare_send", { to: ["friend@proton.me"], subject: "Oi", body: "Tudo bem?" });
-    const narrowed = await call("confirm_send", { ...keys(prepared), ids: [MSG_ID] });
-    expect(narrowed.content[0]!.text).toBe("Only moves, marks and labels can be narrowed.");
+    const { actionId, nonce } = keys(await call("prepare_send", { to: ["friend@proton.me"], subject: "Oi", body: "Tudo bem?" }));
+    const narrowed = await owner().confirm(actionId, "send", nonce, { keep: [[MSG_ID]] });
+    expect(narrowed).toEqual({ ok: false, error: "Only messages and threads can be unticked." });
     expect(account.sent.packages).toBeUndefined();
   });
 });

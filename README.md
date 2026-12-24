@@ -25,12 +25,14 @@ You ask in the chat ("what important mail arrived today?", "reply to the shop's 
   - `search_contacts`: contacts by name or e-mail, ordered by recency
   - `whoami`: checks the session and keys live
 - **Changes, only with a click:**
-  - `prepare_send`, `prepare_reply`, `prepare_forward` (carries original attachments by default), `prepare_draft`, `prepare_update_draft`, `prepare_send_draft`, `prepare_move` (with optional `mark_read: true`), `prepare_mark` (read, unread, star), `prepare_label`, and `prepare_unsubscribe` change nothing in Proton; they request a card from the host.
+  - `prepare_send`, `prepare_reply`, `prepare_forward` (carries original attachments by default), `prepare_draft`, `prepare_update_draft`, `prepare_send_draft`, `prepare_organize` (move, mark, star and label), and `prepare_unsubscribe` change nothing in Proton; they request a card from the host.
+  - `prepare_organize` takes a list of changes, so one triage is one card: each change names messages or threads and what to do with them, for example `move_to: "archive"` with `mark: "read"`. A card holds up to 10 changes, 100 messages and 25 threads. The changes run in order, and if Proton refuses one, the card says which were done and which were not.
   - Sends, replies, forwards, and existing drafts support optional `send_at` scheduling (`DeliveryTime`) and `from` alias selection (replies and forwards default to the receiving alias).
-  - The card's primary action (for example, **Save draft** or **Send now**) calls `confirm_*` with a single-use code. An action never runs twice. On send/draft cards you can edit subject/body inline or click **Save draft** instead of sending; on moves/marks/labels you can untick items or click **Cancel**. A corrected `prepare_*` call with `replaces` retires the old card. When the card loads again later, `action_status` shows what happened.
-  - If the host shows only text or the card lacks its confirmation code, every `prepare_*` call returns a `/confirm/<actionId>` link on the Worker, protected by your sign-in (`HttpOnly; SameSite=Lax` session cookie + CSRF token), so you can review, edit, and confirm in a browser.
+  - The card's main button (for example, **Save draft** or **Send**) calls `confirm_*` with a single-use code. An action never runs twice. On send and draft cards you can edit the subject and the text, or click **Save draft** instead of sending; on organize cards you can untick items or whole changes.
+  - A card with nothing left to decide folds into one line, such as "E-mail to ana@example.com · sent". A corrected `prepare_*` call with `replaces` retires the old card, which folds too. When a card loads again later, `action_status` says what happened.
+  - If the host shows only text or the card lacks its confirmation code (the card then offers **Review in browser**), every `prepare_*` call returns a `/confirm/<actionId>` link on the Worker, protected by your sign-in (`HttpOnly; SameSite=Lax` session cookie + CSRF token), so you can review, edit, and confirm in a browser.
   - To diagnose a missing card, check `tools/list` for `_meta.ui.resourceUri` on `prepare_draft` and `resources/read` for `text/html;profile=mcp-app`. The [MCP Apps host](https://modelcontextprotocol.io/extensions/apps/overview) loads the UI and delivers the tool result over the bridge. Text and structured output alone do not establish whether it rendered. The draft preview is model-visible. The single-use code belongs only in private tool metadata. Never paste it into chat.
-  - After upgrading, refresh the connector's tool list. New cards use `ui://proton-mail/confirm-v2.html`. Earlier resource links remain readable. When testing a host, distinguish a missing frame (check tool discovery and host rendering), a stuck loading message (check the module request and bridge initialization), and a missing confirmation code (check private metadata delivery). Never log the payload or the code.
+  - After upgrading, refresh the connector's tool list. New cards use `ui://proton-mail/confirm-v3.html`. Earlier resource links remain readable. When testing a host, distinguish a missing frame (check tool discovery and host rendering), a stuck loading message (check the module request and bridge initialization), and a missing confirmation code (check private metadata delivery). Never log the payload or the code.
   - The card uses the host's colors and fonts (Claude passes them), so it follows light and dark mode.
 - **Sending:** plain text, to Proton addresses (end-to-end encrypted) and simple external addresses.
   - Refused when the contact has its own settings, the recipient publishes a PGP key, or the account signs external messages.
@@ -76,6 +78,8 @@ Proton session. Disconnecting a client and signing out of Proton are
 separate actions.
 
 ### From 0.6.0
+
+`prepare_move`, `prepare_mark` and `prepare_label` became `prepare_organize`: refresh the connector's tool list and update the plugin. Moves, marks and labels that were waiting for a click during the upgrade show as expired; ask for them again.
 
 The owner token is gone. Choose [who signs you in](#who-signs-you-in), set `SESSION_SECRET`, deploy, and delete the old secret with `npx wrangler secret delete OWNER_TOKEN_SHA256`. Connected clients and the Proton session keep working.
 

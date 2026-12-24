@@ -1,6 +1,6 @@
 {
   "name": "proton-mail-mcp",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Self-hosted remote MCP server for Proton Mail on Cloudflare Workers, with a plugin for Claude and ChatGPT",
   "private": true,
   "license": "MIT",

@@ -24,38 +24,63 @@ const WHATS_NEW_SCAN = 100;
 type PollerRow = { event_id: string | null; polled_at: number | null; error: string | null; gap_at: number | null };
 export type WhatsNewInput = { since?: number; includeRead: boolean; limit: number };
 
-export type ActionKind = "send" | "draft" | "move" | "mark" | "label" | "unsubscribe";
-type Change = { scope: mail.Scope; ids: string[]; mutations: mail.Mutation[]; summary: string };
-type Payloads = {
-  send: mail.Draft;
-  draft: mail.Draft;
-  move: Change;
-  mark: Change;
-  label: Change;
-  unsubscribe: mail.UnsubscribeTarget;
-};
+export type ActionKind = "send" | "draft" | "organize" | "unsubscribe";
 
-// long marks a field the card shows as a block of text, such as a message body.
-export type Field = { label: string; value: string; long?: boolean };
+// One change to a group of messages or threads, as the assistant asks for it.
+export type ChangeInput = {
+  message_ids?: string[];
+  thread_ids?: string[];
+  move_to?: string;
+  mark?: mail.Mark;
+  add_label?: string;
+  remove_label?: string;
+};
+// The same change as Proton runs it. name and done say it before and after.
+type Step = { mutation: mail.Mutation; name: string; done: string };
+type Change = { scope: mail.Scope; ids: string[]; steps: Step[] };
+type Payloads = { send: mail.Draft; draft: mail.Draft; organize: Change[]; unsubscribe: mail.UnsubscribeTarget };
+
+export type Field = { label: string; value: string };
 export type ActionMeta = {
+  /** What it is about. It stays on the card when the rest folds away. */
   title: string;
+  /** The question to the owner, and the button that answers yes. */
+  ask: string;
+  actionLabel: string;
   fields: Field[];
-  items: mail.CardItem[];
-  editable?: boolean;
+  changes: { title: string; noun: string; items: mail.CardItem[] }[];
   canSaveDraft?: boolean;
+  /** The text the owner may edit. */
   draft?: { subject: string; body: string };
 };
 export type Prepared = ActionMeta & { actionId: string; nonce: string; expiresAt: number };
-export type ConfirmOptions = { ids?: string[]; subject?: string; body?: string; saveAsDraft?: boolean };
-export type ActionPreview = ActionMeta & { actionId: string; kind: ActionKind; status: string; result: string; expiresAt: number };
+/** keep: the IDs that stay ticked, one list per change. */
+export type ConfirmOptions = { keep?: string[][]; subject?: string; body?: string; saveAsDraft?: boolean };
+export type ActionPreview = ActionMeta & { status: string; result: string; expiresAt: number };
 
 type StoredPayload<K extends ActionKind = ActionKind> = { data: Payloads[K]; meta: ActionMeta };
 
 const CANCELLED = "Cancelled. Nothing was changed.";
 const REPLACED = "This card was replaced by a newer one.";
-const SYSTEM_NAMES: Record<string, string> = { inbox: "Inbox", archive: "Archive", spam: "Spam", trash: "Trash" };
-const count = (scope: mail.Scope, ids: string[]) =>
-  `${ids.length} ${scope === "conversations" ? "thread" : "message"}${ids.length === 1 ? "" : "s"}`;
+// One lookup lists up to 100 messages, and each thread costs one of the 50
+// subrequests the plan allows per call.
+export const MAX_MESSAGES = 100;
+export const MAX_THREADS = 25;
+const BATCH = 25; // IDs in one write to Proton.
+const MOVES: Record<mail.MoveTarget, [name: string, done: string]> = {
+  inbox: ["Move to Inbox", "moved to Inbox"],
+  archive: ["Archive", "archived"],
+  spam: ["Move to Spam", "moved to Spam"],
+  trash: ["Move to Trash", "moved to Trash"],
+};
+const MARKED: Record<mail.Mark, [name: string, done: string]> = {
+  read: ["Mark as read", "marked as read"],
+  unread: ["Mark as unread", "marked as unread"],
+  starred: ["Star", "starred"],
+  unstarred: ["Remove star", "unstarred"],
+};
+const nounOf = (scope: mail.Scope) => (scope === "conversations" ? "thread" : "message");
+const count = (scope: mail.Scope, n: number) => `${n} ${nounOf(scope)}${n === 1 ? "" : "s"}`;
 
 // What an operation reports back. Errors are plain text for the model and the owner.
 export type Outcome<T> = { ok: true; value: T } | { ok: false; error: string };
@@ -110,6 +135,8 @@ export class Mailbox extends DurableObject<Env> {
       id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, nonce_hash TEXT NOT NULL,
       status TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL
     )`);
+    // Prepared by a version that had one tool for each of these.
+    this.sql.exec("UPDATE pending_actions SET status = 'expired' WHERE status = 'pending' AND kind IN ('move', 'mark', 'label')");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS poller (
       id INTEGER PRIMARY KEY CHECK (id = 1), event_id TEXT, polled_at INTEGER, error TEXT, gap_at INTEGER
     )`);
@@ -465,15 +492,7 @@ export class Mailbox extends DurableObject<Env> {
         body: input.body,
         ...(sendAt ? { sendAt } : {}),
       };
-      const title = kind === "draft" ? "Save draft" : sendAt ? "Schedule e-mail" : "Send e-mail";
-      return this.prepare(kind, draft, {
-        title,
-        fields: draftFields(ring.address.Email, draft),
-        items: [],
-        editable: true,
-        canSaveDraft: kind === "send",
-        draft: { subject: draft.subject, body: draft.body },
-      });
+      return this.compose(kind, kind === "draft" ? "Draft" : "E-mail", draft);
     });
   }
 
@@ -488,16 +507,7 @@ export class Mailbox extends DurableObject<Env> {
       const keys = await this.unlocked(t);
       const sendAt = kind === "send" ? parseSchedule(opts.sendAt) : undefined;
       const draft = await mail.replyDraft(t, keys, this.env.OWNER_EMAIL, parentId, body, all, { from: opts.from, sendAt });
-      const fromEmail = draft.fromEmail ?? this.env.OWNER_EMAIL;
-      const title = kind === "draft" ? "Save reply draft" : sendAt ? (all ? "Schedule reply all" : "Schedule reply") : (all ? "Reply all" : "Reply");
-      return this.prepare(kind, draft, {
-        title,
-        fields: draftFields(fromEmail, draft),
-        items: [],
-        editable: true,
-        canSaveDraft: kind === "send",
-        draft: { subject: draft.subject, body: draft.body },
-      });
+      return this.compose(kind, kind === "draft" ? "Reply draft" : "Reply", draft);
     });
   }
 
@@ -509,21 +519,7 @@ export class Mailbox extends DurableObject<Env> {
       const keys = await this.unlocked(t);
       const sendAt = parseSchedule(input.sendAt);
       const draft = await mail.forwardDraft(t, keys, this.env.OWNER_EMAIL, parentId, { ...input, sendAt });
-      const fromEmail = draft.fromEmail ?? this.env.OWNER_EMAIL;
-      const fields = draftFields(fromEmail, draft);
-      if (draft.carry?.length) {
-        fields.push({ label: "Attachments", value: draft.carry.map((a) => `${a.name} (${a.kb} KB)`).join(", ") });
-      } else if (input.includeAttachments === false) {
-        fields.push({ label: "Attachments", value: "The original's attachments are not included." });
-      }
-      return this.prepare("send", draft, {
-        title: sendAt ? "Schedule forward" : "Forward",
-        fields,
-        items: [],
-        editable: true,
-        canSaveDraft: true,
-        draft: { subject: draft.subject, body: draft.body },
-      });
+      return this.compose("send", "Forward", draft, input.includeAttachments === false ? "The original's attachments are not included." : undefined);
     });
   }
 
@@ -547,13 +543,7 @@ export class Mailbox extends DurableObject<Env> {
         subject: patch.subject !== undefined ? patch.subject : existing.subject,
         body: patch.body !== undefined ? patch.body : existing.body,
       };
-      return this.prepare("draft", updated, {
-        title: "Update draft",
-        fields: draftFields(ring.address.Email, updated),
-        items: [],
-        editable: true,
-        draft: { subject: updated.subject, body: updated.body },
-      });
+      return this.compose("draft", "Draft", updated);
     });
   }
 
@@ -566,66 +556,59 @@ export class Mailbox extends DurableObject<Env> {
         throw new Error("This draft has no recipients. Update it first.");
       }
       const draft: mail.Draft = { ...existing, ...(sendAt ? { sendAt } : {}) };
-      const fromEmail = draft.fromEmail ?? this.env.OWNER_EMAIL;
-      return this.prepare("send", draft, {
-        title: sendAt ? "Schedule draft" : "Send draft",
-        fields: draftFields(fromEmail, draft),
-        items: [],
-        editable: true,
-        canSaveDraft: true,
-        draft: { subject: draft.subject, body: draft.body },
-      });
+      return this.compose("send", "Draft", draft);
     });
   }
 
-  // target is a system folder name or the ID of one of the owner's folders.
-  prepareMove(scope: mail.Scope, ids: string[], target: string, markRead = false) {
+  // Every card about a message: what it is, to whom, and the text to edit.
+  private compose(kind: "send" | "draft", what: string, draft: mail.Draft, attachments?: string) {
+    const all = [...draft.to, ...draft.cc, ...draft.bcc];
+    const files = [...(draft.carry ?? []), ...(draft.existingAttachments ?? [])];
+    const fields: Field[] = [
+      { label: "From", value: draft.fromEmail ?? this.env.OWNER_EMAIL },
+      { label: "To", value: draft.to.join(", ") },
+      { label: "Cc", value: draft.cc.join(", ") },
+      { label: "Bcc", value: draft.bcc.join(", ") },
+      { label: "Delivery", value: draft.sendAt ? utc(draft.sendAt) : "" },
+      { label: "Attachments", value: attachments ?? files.map((a) => `${a.name} (${a.kb} KB)`).join(", ") },
+    ];
+    return this.prepare(kind, draft, {
+      title: `${what} ${all.length ? `to ${all[0]}` : "without recipients"}${all.length > 1 ? ` and ${all.length - 1} more` : ""}`,
+      ask: kind === "draft" ? "Save it to Drafts? It is not sent." : draft.sendAt ? "Schedule it?" : "Send it?",
+      actionLabel: kind === "draft" ? "Save draft" : draft.sendAt ? "Schedule" : "Send",
+      fields: fields.filter((f) => f.value),
+      changes: [],
+      draft: { subject: draft.subject, body: draft.body },
+      ...(kind === "send" ? { canSaveDraft: true } : {}),
+    });
+  }
+
+  // Everything one triage changes, on one card.
+  prepareOrganize(inputs: ChangeInput[]) {
     return this.run(async (t) => {
-      const system = (mail.MOVE_TARGETS as Record<string, string>)[target];
-      let labelId = system;
-      let name = SYSTEM_NAMES[target] ?? target;
-      if (!labelId) {
-        const folder = (await mail.listLabels(t)).find((l) => l.kind === "folder" && l.id === target);
-        if (!folder) throw new Error("Unknown folder. Use list_folders for the IDs.");
-        labelId = folder.id;
-        name = folder.path;
+      const custom = inputs.some((c) => c.add_label || c.remove_label || (c.move_to && !Object.hasOwn(mail.MOVE_TARGETS, c.move_to)));
+      const labels = custom ? await mail.listLabels(t) : [];
+      const changes = inputs.map((input) => toChange(input, labels));
+      const idsOf = (scope: mail.Scope) => [...new Set(changes.filter((c) => c.scope === scope).flatMap((c) => c.ids))];
+      const messages = idsOf("messages");
+      const threads = idsOf("conversations");
+      if (messages.length > MAX_MESSAGES || threads.length > MAX_THREADS) {
+        throw new Error(`One card holds up to ${MAX_MESSAGES} messages and ${MAX_THREADS} threads. Prepare the rest after the owner answers this one.`);
       }
-      const mutations: mail.Mutation[] = [{ op: "label", labelId }];
-      if (markRead) mutations.push({ op: "read" });
-      const summary = markRead ? `moved to ${name} and marked read` : `moved to ${name}`;
-      const change: Change = { scope, ids, mutations, summary };
-      return this.prepare("move", change, {
-        title: markRead ? `Move ${count(scope, ids)} to ${name} and mark read` : `Move ${count(scope, ids)} to ${name}`,
+      const items = new Map([
+        ...(await mail.cardItems(t, "messages", messages)),
+        ...(await mail.cardItems(t, "conversations", threads)),
+      ].map((item) => [item.id, item]));
+      return this.prepare("organize", changes, {
+        title: [messages.length && count("messages", messages.length), threads.length && count("conversations", threads.length)].filter(Boolean).join(" and "),
+        ask: changes.length === 1 ? "Make this change?" : `Make these ${changes.length} changes?`,
+        actionLabel: changes.length === 1 ? changes[0]!.steps[0]!.name : "Apply changes",
         fields: [],
-        items: await mail.cardItems(t, scope, ids),
-      });
-    });
-  }
-
-  prepareMark(scope: mail.Scope, ids: string[], state: mail.Mark) {
-    return this.run(async (t) => {
-      const names = { read: "read", unread: "unread", starred: "starred", unstarred: "unstarred" } as const;
-      const change: Change = { scope, ids, mutations: [mail.MARKS[state]], summary: `marked ${names[state]}` };
-      return this.prepare("mark", change, {
-        title: `Mark ${count(scope, ids)} as ${names[state]}`,
-        fields: [],
-        items: await mail.cardItems(t, scope, ids),
-      });
-    });
-  }
-
-  prepareLabel(scope: mail.Scope, ids: string[], labelId: string, add: boolean) {
-    return this.run(async (t) => {
-      const label = (await mail.listLabels(t)).find((l) => l.kind === "label" && l.id === labelId);
-      if (!label) throw new Error("Unknown label. Use list_folders for the IDs.");
-      const change: Change = {
-        scope, ids, mutations: [{ op: add ? "label" : "unlabel", labelId }],
-        summary: add ? `labelled ${label.path}` : `unlabelled ${label.path}`,
-      };
-      return this.prepare("label", change, {
-        title: add ? `Label ${count(scope, ids)} ${label.path}` : `Remove ${label.path} from ${count(scope, ids)}`,
-        fields: [],
-        items: await mail.cardItems(t, scope, ids),
+        changes: changes.map((c) => ({
+          title: c.steps.map((s, i) => (i ? s.name[0]!.toLowerCase() + s.name.slice(1) : s.name)).join(", "),
+          noun: nounOf(c.scope),
+          items: c.ids.map((id) => items.get(id)!),
+        })),
       });
     });
   }
@@ -633,17 +616,15 @@ export class Mailbox extends DurableObject<Env> {
   prepareUnsubscribe(messageId: string) {
     return this.run(async (t) => {
       const target = await mail.inspectUnsubscribe(t, await this.unlocked(t), this.env.OWNER_EMAIL, messageId);
-      const methodDesc = target.method === "one-click"
-        ? "One-click unsubscribe via Proton"
-        : `Send unsubscribe e-mail to ${target.mailto!.to.join(", ")} from ${target.fromEmail}`;
       return this.prepare("unsubscribe", target, {
-        title: `Unsubscribe from ${target.from}`,
+        title: target.from,
+        ask: "Unsubscribe from this list?",
+        actionLabel: "Unsubscribe",
         fields: [
-          { label: "Sender", value: target.from },
           { label: "Subject", value: target.subject },
-          { label: "Method", value: methodDesc },
+          { label: "Method", value: target.method === "one-click" ? "One click, through Proton" : `An e-mail to ${target.mailto!.to.join(", ")} from ${target.fromEmail}` },
         ],
-        items: [],
+        changes: [],
       });
     });
   }
@@ -666,14 +647,14 @@ export class Mailbox extends DurableObject<Env> {
     this.sql.exec("UPDATE pending_actions SET status = 'replaced', result = ? WHERE id = ? AND status = 'pending'", REPLACED, oldId);
   }
 
-  // What the card shows when it loads again later in the conversation.
-  actionStatus(id: string): { status: string; result: string; expiresAt: number } | undefined {
+  // How the action stands now. The card asks whenever it loads. Only expired
+  // actions are ever deleted.
+  actionStatus(id: string): { status: string; result: string } {
     const row = this.sql.exec<{ status: string; result: string; expires_at: number }>(
       "SELECT status, result, expires_at FROM pending_actions WHERE id = ?", id,
     ).toArray()[0];
-    if (!row) return undefined;
-    const status = row.status === "pending" && row.expires_at < Date.now() ? "expired" : row.status;
-    return { status, result: row.result, expiresAt: row.expires_at };
+    if (!row || (row.status === "pending" && row.expires_at < Date.now())) return { status: "expired", result: "" };
+    return { status: row.status, result: row.result };
   }
 
   // Used only by the owner-authenticated /confirm/<id> web page for CLI clients.
@@ -682,9 +663,9 @@ export class Mailbox extends DurableObject<Env> {
       "SELECT kind, payload, nonce_hash, status, result, expires_at FROM pending_actions WHERE id = ?", id,
     ).toArray()[0];
     if (!row) return undefined;
-    const stored = JSON.parse(row.payload) as StoredPayload;
-    const status = row.status === "pending" && row.expires_at < Date.now() ? "expired" : row.status;
-    return { actionId: id, kind: row.kind as ActionKind, status, result: row.result, expiresAt: row.expires_at, ...stored.meta };
+    // An action that an earlier version prepared has less to show.
+    const { meta } = JSON.parse(row.payload) as { meta: Partial<ActionMeta> & Pick<ActionMeta, "title" | "fields"> };
+    return { ask: "", actionLabel: "Confirm", changes: [], ...meta, ...this.actionStatus(id), expiresAt: row.expires_at };
   }
 
   async cancel(id: string, nonce: string): Promise<Outcome<string>> {
@@ -714,8 +695,8 @@ export class Mailbox extends DurableObject<Env> {
     if (kind && row.kind !== kind) return { ok: false, error: "This confirmation does not belong to this action." };
     if (row.status === "cancelled") return { ok: false, error: "This action was cancelled." };
     if (row.status === "replaced") return { ok: false, error: REPLACED };
-    if (row.status !== "pending") return { ok: false, error: "This action was already confirmed." };
-    if (row.expires_at < Date.now()) return { ok: false, error: "The action expired. Ask to prepare it again." };
+    if (row.status !== "pending" && row.status !== "expired") return { ok: false, error: "This action was already confirmed." };
+    if (row.status === "expired" || row.expires_at < Date.now()) return { ok: false, error: "The action expired. Ask to prepare it again." };
     if (nonceHash !== undefined && !timingSafeEqual(row.nonce_hash, nonceHash)) return { ok: false, error: "Invalid confirmation code." };
     return { ok: true, value: row };
   }
@@ -740,17 +721,18 @@ export class Mailbox extends DurableObject<Env> {
       const stored = JSON.parse(found.value.payload) as StoredPayload;
       let data: unknown = stored.data;
       let edited = false;
+      let narrowed = false;
 
-      if (options.ids) {
-        if (kind === "send" || kind === "draft" || kind === "unsubscribe") {
-          return { ok: false as const, error: "Only moves, marks and labels can be narrowed." };
-        }
-        const change = data as Change;
-        const keep = change.ids.filter((x) => options.ids!.includes(x));
-        if (keep.length === 0 || keep.length !== new Set(options.ids).size) {
+      if (options.keep) {
+        if (kind !== "organize") return { ok: false as const, error: "Only messages and threads can be unticked." };
+        const { keep } = options;
+        const changes = data as Change[];
+        const listed = keep.length === changes.length && keep.every((ids, i) => ids.every((x) => changes[i]!.ids.includes(x)));
+        if (!listed || !keep.some((ids) => ids.length)) {
           return { ok: false as const, error: "The selection must be a non-empty part of what the card listed." };
         }
-        data = { ...change, ids: keep };
+        narrowed = keep.some((ids, i) => new Set(ids).size < changes[i]!.ids.length);
+        data = changes.map((c, i) => ({ ...c, ids: c.ids.filter((x) => keep[i]!.includes(x)) })).filter((c) => c.ids.length);
       }
 
       if (options.subject !== undefined || options.body !== undefined) {
@@ -767,43 +749,45 @@ export class Mailbox extends DurableObject<Env> {
 
       const saveAsDraft = Boolean(options.saveAsDraft && kind === "send");
       this.sql.exec("UPDATE pending_actions SET status = 'executing' WHERE id = ?", id);
+      const progress: Progress = { committed: false, refused: [] };
       try {
-        const progress = { committed: false };
         const result = await this.withSession(
-          (t) => this.execute(t, kind, data, id, progress, { edited, saveAsDraft }),
+          (t) => this.execute(t, kind, data, id, progress, { edited, narrowed, saveAsDraft }),
           () => !progress.committed,
         );
         this.sql.exec("UPDATE pending_actions SET status = 'done', result = ? WHERE id = ?", result, id);
         return { ok: true as const, value: result };
       } catch (error) {
-        const message = this.explain(error);
+        let message = this.explain(error);
+        if (kind === "organize") message = `${stoppedAt(inBatches(data as Change[]), progress.refused)} ${message}`;
+        if (kind === "send" && !saveAsDraft) message = `${message.replace(/\.$/, "")}. Check Sent and Drafts in the Proton app before trying again.`;
         this.sql.exec("UPDATE pending_actions SET status = 'failed', result = ? WHERE id = ?", message, id);
-        const hint = kind === "send" && !saveAsDraft ? " Check Sent and Drafts in the Proton app before trying again." : "";
-        return { ok: false as const, error: message + hint };
+        return { ok: false as const, error: message };
       }
     });
   }
 
+  // The result is the short text that stays on the folded card.
   private async execute(
     tokens: Tokens,
     kind: ActionKind,
     data: unknown,
     id: string,
-    progress: { committed: boolean },
-    opts: { edited: boolean; saveAsDraft: boolean },
+    progress: Progress,
+    opts: { edited: boolean; narrowed: boolean; saveAsDraft: boolean },
   ): Promise<string> {
     if (kind === "draft" || opts.saveAsDraft) {
       const draft = data as mail.Draft;
       if (draft.existingDraftId) {
         await mail.updateDraft(tokens, await this.unlocked(tokens), draft.existingDraftId, draft);
-        return "Draft updated in Proton's Drafts folder.";
+        return "updated in Drafts, not sent";
       }
       await mail.saveDraft(tokens, await this.unlocked(tokens), draft);
-      return "Draft saved in Proton's Drafts folder.";
+      return "saved to Drafts, not sent";
     }
     if (kind === "send") {
       const draft = data as mail.Draft;
-      const sent = await mail.send(
+      await mail.send(
         tokens,
         await this.unlocked(tokens),
         draft,
@@ -813,39 +797,99 @@ export class Mailbox extends DurableObject<Env> {
         },
         { edited: opts.edited },
       );
-      return sent.scheduledAt
-        ? `Scheduled for ${sent.scheduledAt} to ${sent.recipients} recipient(s).`
-        : `Sent to ${sent.recipients} recipient(s).`;
+      return draft.sendAt ? `scheduled for ${utc(draft.sendAt)}` : "sent";
     }
     if (kind === "unsubscribe") {
       const target = data as mail.UnsubscribeTarget;
       progress.committed = true;
       return mail.executeUnsubscribe(tokens, await this.unlocked(tokens), target);
     }
-    const change = data as Change;
-    let changed = change.ids.length;
-    let refused = 0;
-    for (const mutation of change.mutations) {
-      const r = await mail.mutate(tokens, change.scope, change.ids, mutation);
-      changed = Math.min(changed, r.changed);
-      refused = Math.max(refused, r.refused.length);
+    const changes = data as Change[];
+    const batches = inBatches(changes);
+    // A renewed session goes on from the step that found it expired.
+    for (const { scope, ids, step } of batches.flatMap((c) => c.steps.map((step) => ({ ...c, step }))).slice(progress.refused.length)) {
+      progress.refused.push((await mail.mutate(tokens, scope, ids, step.mutation)).refused.map((r) => r.id));
     }
-    const noun = change.scope === "conversations" ? "thread(s)" : "message(s)";
-    return `${changed} ${noun} ${change.summary}.${refused ? ` ${refused} refused by Proton.` : ""}`;
+    const whole = changes.length === 1 && !opts.narrowed && !progress.refused.flat().length;
+    return whole ? changes[0]!.steps.map((s) => s.done).join(", ") : progressOf(batches, progress.refused).done.join("; ");
   }
 }
 
-function draftFields(from: string, d: mail.Draft): Field[] {
-  const fields: Field[] = [{ label: "From", value: from }, { label: "To", value: d.to.join(", ") }];
-  if (d.cc.length) fields.push({ label: "Cc", value: d.cc.join(", ") });
-  if (d.bcc.length) fields.push({ label: "Bcc", value: d.bcc.join(", ") });
-  if (d.sendAt) fields.push({ label: "Scheduled", value: new Date(d.sendAt * 1000).toISOString() });
-  if (d.existingAttachments?.length) {
-    fields.push({ label: "Attachments", value: d.existingAttachments.map((a) => `${a.name} (${a.kb} KB)`).join(", ") });
+// refused has one list of IDs for each step that ran, in order.
+type Progress = { committed: boolean; refused: string[][] };
+
+function toChange(input: ChangeInput, labels: mail.Label[]): Change {
+  if (Boolean(input.message_ids?.length) === Boolean(input.thread_ids?.length)) {
+    throw new Error("Each change takes either message_ids or thread_ids, not both.");
   }
-  fields.push({ label: "Subject", value: d.subject }, { label: "Message", value: d.body, long: true });
-  return fields;
+  const find = (kind: mail.Label["kind"], id: string) => {
+    const label = labels.find((l) => l.kind === kind && l.id === id);
+    if (!label) throw new Error(`Unknown ${kind}. Use list_folders for the IDs.`);
+    return label;
+  };
+  const steps: Step[] = [];
+  const add = (mutation: mail.Mutation, [name, done]: [string, string]) => steps.push({ mutation, name, done });
+  if (input.move_to && Object.hasOwn(mail.MOVE_TARGETS, input.move_to)) {
+    const target = input.move_to as mail.MoveTarget;
+    add({ op: "label", labelId: mail.MOVE_TARGETS[target] }, MOVES[target]);
+  } else if (input.move_to) {
+    const { id, path } = find("folder", input.move_to);
+    add({ op: "label", labelId: id }, [`Move to ${path}`, `moved to ${path}`]);
+  }
+  if (input.mark) add(mail.MARKS[input.mark], MARKED[input.mark]);
+  if (input.add_label) {
+    const { id, path } = find("label", input.add_label);
+    add({ op: "label", labelId: id }, [`Label ${path}`, `labelled ${path}`]);
+  }
+  if (input.remove_label) {
+    const { id, path } = find("label", input.remove_label);
+    add({ op: "unlabel", labelId: id }, [`Remove label ${path}`, `removed from ${path}`]);
+  }
+  if (!steps.length) throw new Error("Each change needs move_to, mark, add_label or remove_label.");
+  return {
+    scope: input.thread_ids?.length ? "conversations" : "messages",
+    ids: [...new Set(input.thread_ids?.length ? input.thread_ids : input.message_ids)],
+    steps,
+  };
 }
+
+const inBatches = (changes: Change[]): Change[] => changes.flatMap((c) =>
+  Array.from({ length: Math.ceil(c.ids.length / BATCH) }, (_, i) => ({ ...c, ids: c.ids.slice(i * BATCH, (i + 1) * BATCH) })));
+
+// Batches in a row that came to the same are one thing to the owner.
+type Tally = { scope: mail.Scope; what: string; n: number; no: number };
+function tally(list: Tally[], scope: mail.Scope, steps: Step[], n: number, no = 0) {
+  const what = steps.map((s) => s.done).join(" and ");
+  const last = list.at(-1);
+  if (last?.scope === scope && last.what === what) {
+    last.n += n;
+    last.no += no;
+  } else {
+    list.push({ scope, what, n, no });
+  }
+}
+
+function progressOf(batches: Change[], refused: string[][]) {
+  const done: Tally[] = [];
+  const left: Tally[] = [];
+  let first = 0;
+  for (const change of batches) {
+    const ran = change.steps.slice(0, Math.max(0, refused.length - first));
+    const no = new Set(refused.slice(first, first + ran.length).flat()).size;
+    if (ran.length) tally(done, change.scope, ran, change.ids.length - no, no);
+    if (ran.length < change.steps.length) tally(left, change.scope, change.steps.slice(ran.length), change.ids.length);
+    first += change.steps.length;
+  }
+  const say = ({ scope, what, n, no }: Tally) => `${count(scope, n)} ${what}${no ? ` (${no} refused by Proton)` : ""}`;
+  return { done: done.map(say), left: left.map(say) };
+}
+
+function stoppedAt(batches: Change[], refused: string[][]): string {
+  const { done, left } = progressOf(batches, refused);
+  return done.length ? `Done: ${done.join("; ")}. Not done: ${left.join("; ")}.` : "Nothing was changed.";
+}
+
+const utc = (seconds: number) => `${new Date(seconds * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 
 function randomToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));

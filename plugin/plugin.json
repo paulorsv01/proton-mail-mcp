@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "proton-mail",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Search, read, organize, reply to, forward and send your Proton Mail, with every change confirmed on a card in the chat.",
   "author": { "name": "Paulo Vieira", "url": "https://github.com/paulorsv01" },
   "homepage": "https://github.com/paulorsv01/proton-mail-mcp",

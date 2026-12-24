@@ -582,7 +582,7 @@ export async function inspectUnsubscribe(tokens: Tokens, keys: Unlocked, owner: 
 export async function executeUnsubscribe(tokens: Tokens, keys: Unlocked, target: UnsubscribeTarget): Promise<string> {
   if (target.method === "one-click") {
     await call(tokens, "POST", `/mail/v4/messages/${protonId(target.messageId)}/unsubscribe`);
-    return `Unsubscribed from ${target.from} via Proton one-click.`;
+    return "unsubscribed";
   }
   if (!target.mailto?.to.length) throw new Error("Missing unsubscribe address.");
   const draft: Draft = {
@@ -596,7 +596,7 @@ export async function executeUnsubscribe(tokens: Tokens, keys: Unlocked, target:
   };
   await send(tokens, keys, draft, async () => undefined);
   await call(tokens, "PUT", "/mail/v4/messages/mark/unsubscribed", { body: { IDs: [target.messageId] } });
-  return `Sent unsubscribe e-mail to ${target.mailto.to.join(", ")} and marked ${target.from} as unsubscribed.`;
+  return `unsubscribed by e-mail to ${target.mailto.to.join(", ")}`;
 }
 
 // ---- Composing, drafts and sending ----
@@ -850,8 +850,6 @@ async function encryptToSelf(text: string, key: PrivateKey): Promise<string> {
   return encrypt({ message: await createMessage({ text }), encryptionKeys: key.toPublic(), signingKeys: key, format: "armored" }) as Promise<string>;
 }
 
-export type SendResult = { draftId: string; recipients: number; scheduledAt?: string };
-
 // Each recipient costs two lookups; the plan allows 50 subrequests per call.
 export const MAX_RECIPIENTS = 15;
 
@@ -932,7 +930,7 @@ export async function send(
   draft: Draft,
   onDraftCreated: (id: string) => Promise<void>,
   opts: { edited?: boolean } = {},
-): Promise<SendResult> {
+): Promise<void> {
   const ring = writeRing(keys, draft);
   const writeKey = ring.write;
   const all = [...draft.to, ...draft.cc, ...draft.bcc];
@@ -1007,9 +1005,4 @@ export async function send(
   if (draft.sendAt) sendBody.DeliveryTime = draft.sendAt;
 
   await call(tokens, "POST", `/mail/v4/messages/${protonId(draftId)}`, { body: sendBody });
-  return {
-    draftId,
-    recipients: plans.length,
-    ...(draft.sendAt ? { scheduledAt: new Date(draft.sendAt * 1000).toISOString() } : {}),
-  };
 }
