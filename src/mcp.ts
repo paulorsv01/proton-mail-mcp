@@ -4,7 +4,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
 import { CARD_URI, type CardContent, cardHtml, NONCE_META_KEY } from "./card";
-import { ICON_PATH } from "./icons";
+import { ICON_PATH, INLINE_ICON } from "./icons";
 import { toBase64 } from "./proton/sealing";
 import type { ActionKind, Outcome, Prepared } from "./mailbox";
 import { FOLDERS, MARKS, type Mark, MAX_RECIPIENTS } from "./proton/mail";
@@ -157,7 +157,7 @@ export function createServer(): McpServer {
       title: "Proton Mail",
       version: "0.6.0",
       websiteUrl: origin(),
-      icons: [{ src: `${origin()}${ICON_PATH}`, mimeType: "image/png", sizes: ["256x256"] }],
+      icons: [INLINE_ICON, { src: `${origin()}${ICON_PATH}`, mimeType: "image/png", sizes: ["256x256"] }],
     },
     {
       instructions:

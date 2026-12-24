@@ -113,7 +113,7 @@ describe("plugin identity", () => {
       expect(new Uint8Array(await response.arrayBuffer()).slice(1, 4)).toEqual(new TextEncoder().encode("PNG"));
     }
     const info = (await connect()).getServerVersion();
-    expect(info?.icons).toEqual([{ src: `${base}/icon.png`, mimeType: "image/png", sizes: ["256x256"] }]);
+    expect(info?.icons).toEqual([expect.objectContaining({ src: expect.stringMatching(/^data:image\/png;base64,/) }), { src: `${base}/icon.png`, mimeType: "image/png", sizes: ["256x256"] }]);
   });
 
   it("marks sending as destructive, since a sent message cannot be taken back", async () => {
