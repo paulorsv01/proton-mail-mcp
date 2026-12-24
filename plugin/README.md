@@ -4,7 +4,7 @@ A plugin for Claude and ChatGPT. It connects to your own deployment of the MCP s
 
 ## Use it
 
-In Claude, add your fork as a marketplace, `<your-user>/proton-mail-mcp` (Customize → Plugins → Add marketplace, with **Sync automatically** on), install **proton-mail** and connect its **proton** connector, pasting the owner token on the authorization page. Then ask, for example, "what important mail arrived today?" or "reply to the shop's last e-mail". To change anything (send, reply, forward, move, mark, label), review the card or use the authenticated browser link. Nothing changes until you approve the action.
+In Claude, add your fork as a marketplace, `<your-user>/proton-mail-mcp` (Customize → Plugins → Add marketplace, with **Sync automatically** on), install **proton-mail** and connect its **proton** connector, signing in as the owner on the authorization page. Then ask, for example, "what important mail arrived today?" or "reply to the shop's last e-mail". To change anything (send, reply, forward, move, mark, label), review the card or use the authenticated browser link. Nothing changes until you approve the action.
 
 - `skills/proton-mail`: how to search, read and prepare changes.
 - `skills/inbox-triage`: an inbox summary and triage.

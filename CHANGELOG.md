@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** you sign in through an OpenID Connect provider instead of pasting an owner token. Set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OWNER_ID` and the secret `SESSION_SECRET`. Connected clients and the Proton session keep working.
+
 ## [0.6.0] - 2026-12-13
 
 First public release, under the MIT license.

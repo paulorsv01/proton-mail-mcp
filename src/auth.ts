@@ -5,6 +5,8 @@ import { APP_SCRIPT_PATH } from "./card";
 import { iconResponse } from "./icons";
 import type { ActionPreview } from "./mailbox";
 import { type AuthProps, mailbox } from "./mcp";
+import { seal, unseal } from "./seal";
+import { askToSignIn, finishSignIn, SIGN_IN_PATH, signedIn, SignInError } from "./signin";
 import appScript from "./ui/mcp-app.vendor.js";
 
 export type AuthEnv = Env & { OAUTH_PROVIDER: OAuthHelpers };
@@ -13,8 +15,8 @@ const OWNER_USER_ID = "owner";
 export const ADMIN_PATH = "/admin";
 const ADMIN_POLL_PATH = "/admin/enroll";
 const CONFIRM_RE = /^\/confirm\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-const SESSION_COOKIE = "pm_owner";
-const SESSION_TTL_S = 12 * 3600;
+/** How long a review page stays usable. */
+const FORM_MS = 12 * 3600_000;
 
 // Only claude.ai, chatgpt.com (HTTPS) and local loopback callbacks (for Claude
 // Code / Codex CLI / native MCP clients, RFC 8252) may receive an OAuth code.
@@ -79,66 +81,7 @@ const json = (value: unknown, headers = new Headers()) => {
 
 const notFound = () => new Response("Not found", { status: 404 });
 
-// The owner token is never stored: the Worker keeps only its SHA-256
-// (secret OWNER_TOKEN_SHA256, hex) and compares hashes in constant time.
-export async function isOwner(env: Env, presented: string): Promise<boolean> {
-  const expected = env.OWNER_TOKEN_SHA256?.trim().toLowerCase();
-  if (!expected || !/^[0-9a-f]{64}$/.test(expected) || presented.length < 32) return false;
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(presented)));
-  const expectedBytes = Uint8Array.from(expected.match(/../g)!, (hex) => parseInt(hex, 16));
-  return crypto.subtle.timingSafeEqual(digest, expectedBytes);
-}
-
-// HMAC helpers for the /confirm/<id> owner browser session & CSRF tokens.
-async function hmacKey(env: Env): Promise<CryptoKey | undefined> {
-  const secret = env.OWNER_TOKEN_SHA256?.trim().toLowerCase();
-  if (!secret || !/^[0-9a-f]{64}$/.test(secret)) return undefined;
-  return crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
-}
-
-const toHex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-const fromHex = (hex: string) => (/^[0-9a-f]+$/i.test(hex) && hex.length % 2 === 0 ? Uint8Array.from(hex.match(/../g)!, (b) => parseInt(b, 16)) : undefined);
-
-async function signValue(env: Env, value: string): Promise<string> {
-  const key = await hmacKey(env);
-  if (!key) throw new Error("OWNER_TOKEN_SHA256 not configured.");
-  return toHex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value)));
-}
-
-async function verifyValue(env: Env, value: string, sigHex: string): Promise<boolean> {
-  const key = await hmacKey(env);
-  const sig = fromHex(sigHex);
-  if (!key || !sig) return false;
-  return crypto.subtle.verify("HMAC", key, sig, new TextEncoder().encode(value));
-}
-
-function readCookie(request: Request, name: string): string | undefined {
-  const header = request.headers.get("Cookie");
-  if (!header) return undefined;
-  for (const part of header.split(";")) {
-    const [k, ...rest] = part.trim().split("=");
-    if (k === name) return rest.join("=");
-  }
-  return undefined;
-}
-
-async function validSessionExp(request: Request, env: Env): Promise<string | undefined> {
-  const raw = readCookie(request, SESSION_COOKIE);
-  if (!raw) return undefined;
-  const [exp, sig] = raw.split(".");
-  if (!exp || !sig || !/^\d+$/.test(exp)) return undefined;
-  if (Number(exp) < Math.floor(Date.now() / 1000)) return undefined;
-  return (await verifyValue(env, `owner:${exp}`, sig)) ? exp : undefined;
-}
-
-async function createSessionCookie(request: Request, env: Env): Promise<string> {
-  const exp = String(Math.floor(Date.now() / 1000) + SESSION_TTL_S);
-  const sig = await signValue(env, `owner:${exp}`);
-  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
-  return `${SESSION_COOKIE}=${exp}.${sig}; Path=/confirm; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_S}${secure}`;
-}
-
-const tokenField = `<p><label>Owner token<br><input type="password" name="token" autocomplete="current-password" required></label></p>`;
+const signInProblem = (error: SignInError) => page(error.status, `<title>Not signed in</title><h1>Not signed in</h1><p>${escape(error.message)}</p>`);
 
 function consentPage(details: ConsentDescription, handle: string, redirect: { host: string; isLocal: boolean }): string {
   const name = escape(details.clientName);
@@ -150,13 +93,14 @@ function consentPage(details: ConsentDescription, handle: string, redirect: { ho
 <p>Access goes to ${where}.</p>
 <form method="post">
   <input type="hidden" name="handle" value="${escape(handle)}">
-  ${tokenField}
-  <div class="actions"><button class="primary" name="decision" value="approve">Allow</button> <button name="decision" value="deny" formnovalidate>Deny</button></div>
+  <div class="actions"><button class="primary" name="decision" value="approve">Allow</button> <button name="decision" value="deny">Deny</button></div>
 </form>`;
 }
 
 async function authorize(request: Request, env: AuthEnv): Promise<Response> {
   const oauth = env.OAUTH_PROVIDER;
+
+  if (!(await signedIn(request, env))) return askToSignIn(request, env);
 
   if (request.method === "GET") {
     const authRequest = await oauth.parseAuthRequest(request);
@@ -176,7 +120,6 @@ async function authorize(request: Request, env: AuthEnv): Promise<Response> {
     const denied = await oauth.denyConsent(request, handle);
     return new Response(null, { status: 302, headers: denied.headers });
   }
-  if (!(await isOwner(env, String(form.get("token") ?? "")))) return page(403, "<p>Invalid owner token.</p>");
   const approved = await oauth.approveConsent(request, handle, { scope: [] });
   const props: AuthProps = { owner: env.OWNER_EMAIL };
   const { redirectTo } = await oauth.completeAuthorization({
@@ -246,35 +189,18 @@ ${fieldsHtml ? `<dl>${fieldsHtml}</dl>` : ""}
 }
 
 async function confirmWeb(request: Request, env: Env, actionId: string): Promise<Response> {
+  if (!(await signedIn(request, env))) return askToSignIn(request, env);
   if (request.method === "GET") {
-    const exp = await validSessionExp(request, env);
-    if (!exp) {
-      return reviewPage(
-        200,
-        `<title>Review action</title><h1>Sign in to review this action</h1>
-<p>Enter your owner token here to review the details. Signing in makes no changes. Never paste your token into chat.</p>
-<form method="post"><input type="hidden" name="step" value="unlock">${tokenField}<div class="actions"><button class="primary">Continue</button></div></form>`,
-      );
-    }
     const preview = await mailbox().actionPreview(actionId);
     if (!preview) return reviewPage(404, "<title>Not found</title><h1>Unknown action</h1><p>This confirmation link does not exist or already expired.</p>");
-    const csrf = await signValue(env, `csrf:${actionId}:${exp}`);
-    return reviewPage(200, renderConfirmPage(preview, csrf));
+    return reviewPage(200, renderConfirmPage(preview, await seal("form", actionId, FORM_MS)));
   }
 
   if (request.method !== "POST") return new Response(null, { status: 405 });
   const form = await request.formData();
-
-  if (form.get("step") === "unlock") {
-    if (!(await isOwner(env, String(form.get("token") ?? "")))) return reviewPage(403, "<p>Invalid owner token.</p>");
-    const headers = new Headers({ Location: `/confirm/${actionId}`, "Set-Cookie": await createSessionCookie(request, env) });
-    return new Response(null, { status: 303, headers });
-  }
-
-  const exp = await validSessionExp(request, env);
-  const csrf = String(form.get("csrf") ?? "");
-  if (!exp || !(await verifyValue(env, `csrf:${actionId}:${exp}`, csrf))) {
-    return reviewPage(403, "<p>Your session expired. Reload the page and try again.</p>");
+  // Only a page this Worker made for this action may confirm it.
+  if ((await unseal("form", String(form.get("csrf") ?? ""))) !== actionId) {
+    return reviewPage(403, "<p>This page expired. Reload it and try again.</p>");
   }
 
   const decision = String(form.get("decision") ?? "");
@@ -304,7 +230,7 @@ async function confirmWeb(request: Request, env: Env, actionId: string): Promise
 // ---- Proton sign-in: closed unless the owner opens it ----
 
 // /admin exists only while the secret ENROLL_OPEN is "1"; otherwise it is a
-// 404 like any unknown path. Even open, it asks for the owner token.
+// 404 like any unknown path. Even open, it needs the owner signed in.
 const enrollOpen = (env: Env) => env.ENROLL_OPEN === "1";
 
 function qrPage(enrollId: string, code: string): string {
@@ -336,23 +262,24 @@ ${renderSVG(code, { border: 2 })}
 }
 
 async function admin(request: Request, env: Env): Promise<Response> {
+  if (!(await signedIn(request, env))) return askToSignIn(request, env);
   if (request.method === "GET") {
     const { enrolled, email } = await mailbox().status();
     return page(200, `<title>Proton</title>
 <h1>Sign in to Proton</h1>
 <p>${enrolled ? `Active session for ${escape(email ?? "")}. Signing in again replaces it.` : "No Proton session."}</p>
-<form method="post">${tokenField}<p><button class="primary">Show QR code</button></p></form>`);
+<form method="post"><p><button class="primary">Show QR code</button></p></form>`);
   }
   if (request.method !== "POST") return new Response(null, { status: 405 });
-  const form = await request.formData();
-  if (!(await isOwner(env, String(form.get("token") ?? "")))) return page(403, "<p>Invalid owner token.</p>");
+  // The cookie is SameSite=Lax, but pages on sibling domains count as the same site.
+  if (request.headers.get("Origin") !== new URL(request.url).origin) return new Response("Forbidden", { status: 403 });
   const started = await mailbox().startEnrollment();
   if (!started.ok) return page(502, `<p>${escape(started.error)}</p>`);
   return page(200, qrPage(started.value.enrollId, started.value.code));
 }
 
 // The enrollment ID is a random UUID handed only to the page that passed the
-// token check; polling with it is what completes the sign-in.
+// sign-in; polling with it is what completes the sign-in.
 async function adminPoll(request: Request): Promise<Response> {
   if (request.method !== "POST") return new Response(null, { status: 405 });
   const { enrollId } = (await request.json()) as { enrollId?: unknown };
@@ -375,13 +302,15 @@ export const defaultHandler = {
       });
     }
     const confirmMatch = CONFIRM_RE.exec(pathname);
-    if (confirmMatch) return confirmWeb(request, env, confirmMatch[1]!);
-    if (pathname === ADMIN_PATH) return enrollOpen(env) ? admin(request, env) : notFound();
-    if (pathname === ADMIN_POLL_PATH) return enrollOpen(env) ? adminPoll(request) : notFound();
-    if (pathname !== "/authorize") return notFound();
     try {
+      if (confirmMatch) return await confirmWeb(request, env, confirmMatch[1]!);
+      if (pathname === SIGN_IN_PATH && request.method === "GET") return await finishSignIn(request, env);
+      if (pathname === ADMIN_PATH) return enrollOpen(env) ? await admin(request, env) : notFound();
+      if (pathname === ADMIN_POLL_PATH) return enrollOpen(env) ? await adminPoll(request) : notFound();
+      if (pathname !== "/authorize") return notFound();
       return await authorize(request, env);
     } catch (error) {
+      if (error instanceof SignInError) return signInProblem(error);
       if (error instanceof AuthorizationError && error.redirectTo) return Response.redirect(error.redirectTo, 302);
       if (error instanceof AuthorizationError || error instanceof CimdFetchError) {
         const message = error instanceof AuthorizationError ? error.description : "This app could not be verified.";

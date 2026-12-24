@@ -12,8 +12,8 @@ You ask in the chat ("what important mail arrived today?", "reply to the shop's 
 
 ## How it works
 
-- **Connect:** claude.ai, ChatGPT, or a local CLI (`localhost` / `127.0.0.1` callback) opens `/authorize`, and you paste the **owner token**. The Worker keeps only its SHA-256 (secret `OWNER_TOKEN_SHA256`). Only redirects to `claude.ai`, `chatgpt.com`, or loopback hosts receive a token.
-- **Sign in to Proton:** `/admin` exists only while the secret `ENROLL_OPEN=1` is set; otherwise it answers 404. It asks for the token and shows a QR code for the Proton app (**Settings → Sign in on another device**). The Worker accepts only the `OWNER_EMAIL` account. Delete `ENROLL_OPEN` after signing in.
+- **Connect:** claude.ai, ChatGPT, or a local CLI (`localhost` / `127.0.0.1` callback) opens `/authorize`, where you sign in as the owner through your OpenID Connect provider and allow the client. Only the account in `OWNER_ID` gets in, and it stays signed in for 30 days in that browser. Only redirects to `claude.ai`, `chatgpt.com`, or loopback hosts receive a code.
+- **Sign in to Proton:** `/admin` exists only while the secret `ENROLL_OPEN=1` is set; otherwise it answers 404. It needs the same sign-in and shows a QR code for the Proton app (**Settings → Sign in on another device**). The Worker accepts only the `OWNER_EMAIL` account. Delete `ENROLL_OPEN` after signing in.
 - **Session:** the `Mailbox` Durable Object holds the Proton session and the key password, encrypted with the key Proton keeps for that session (local key, as in proton-cli). Revoking the session in Proton makes what is stored useless.
 - **Watcher:** while a session exists, an alarm in `Mailbox` reads Proton's event stream every minute (`/core/v4/events`) and notes the IDs of messages that arrive in the Inbox, kept 7 days. It stores no senders or subjects: `whats_new` asks Proton for them when called. It stops by itself when the session ends; a failed check retries in 5 minutes.
 - **Reads, no approval:**
@@ -28,8 +28,8 @@ You ask in the chat ("what important mail arrived today?", "reply to the shop's 
   - `prepare_send`, `prepare_reply`, `prepare_forward` (carries original attachments by default), `prepare_draft`, `prepare_update_draft`, `prepare_send_draft`, `prepare_move` (with optional `mark_read: true`), `prepare_mark` (read, unread, star), `prepare_label`, and `prepare_unsubscribe` change nothing in Proton; they request a card from the host.
   - Sends, replies, forwards, and existing drafts support optional `send_at` scheduling (`DeliveryTime`) and `from` alias selection (replies and forwards default to the receiving alias).
   - The card's primary action (for example, **Save draft** or **Send now**) calls `confirm_*` with a single-use code. An action never runs twice. On send/draft cards you can edit subject/body inline or click **Save draft** instead of sending; on moves/marks/labels you can untick items or click **Cancel**. A corrected `prepare_*` call with `replaces` retires the old card. When the card loads again later, `action_status` shows what happened.
-  - If the host shows only text or the card lacks its confirmation code, every `prepare_*` call returns a `/confirm/<actionId>` link on the Worker, protected by the owner token (`HttpOnly; SameSite=Strict` session cookie + CSRF token), so you can review, edit, and confirm in a browser.
-  - To diagnose a missing card, check `tools/list` for `_meta.ui.resourceUri` on `prepare_draft` and `resources/read` for `text/html;profile=mcp-app`. The [MCP Apps host](https://modelcontextprotocol.io/extensions/apps/overview) loads the UI and delivers the tool result over the bridge. Text and structured output alone do not establish whether it rendered. The draft preview is model-visible. The single-use code belongs only in private tool metadata. Never paste it or the owner token into chat.
+  - If the host shows only text or the card lacks its confirmation code, every `prepare_*` call returns a `/confirm/<actionId>` link on the Worker, protected by your sign-in (`HttpOnly; SameSite=Lax` session cookie + CSRF token), so you can review, edit, and confirm in a browser.
+  - To diagnose a missing card, check `tools/list` for `_meta.ui.resourceUri` on `prepare_draft` and `resources/read` for `text/html;profile=mcp-app`. The [MCP Apps host](https://modelcontextprotocol.io/extensions/apps/overview) loads the UI and delivers the tool result over the bridge. Text and structured output alone do not establish whether it rendered. The draft preview is model-visible. The single-use code belongs only in private tool metadata. Never paste it into chat.
   - After upgrading, refresh the connector's tool list. New cards use `ui://proton-mail/confirm-v2.html`. Earlier resource links remain readable. When testing a host, distinguish a missing frame (check tool discovery and host rendering), a stuck loading message (check the module request and bridge initialization), and a missing confirmation code (check private metadata delivery). Never log the payload or the code.
   - The card uses the host's colors and fonts (Claude passes them), so it follows light and dark mode.
 - **Sending:** plain text, to Proton addresses (end-to-end encrypted) and simple external addresses.
@@ -53,10 +53,18 @@ You need a Cloudflare account with a domain on it, and a Proton account.
    npm test                         # workerd tests, with proton-cli vectors and a simulated Proton
    npm run build                    # dry run
    ```
-4. Set the values from step 2. Deploy: `npx wrangler login`, then `npm run vendor && npx wrangler deploy`. Wrangler creates the KV namespace and the Durable Object.
-5. Generate a random owner token, keep it in a password manager, and publish only its hash: `printf %s "$TOKEN" | shasum -a 256 | cut -d" " -f1 | npx wrangler secret put OWNER_TOKEN_SHA256`.
+4. Choose [who signs you in](#who-signs-you-in) and set the values from step 2.
+5. Deploy: `npx wrangler login`, then `npm run vendor && npx wrangler deploy`. Wrangler creates the KV namespace and the Durable Object. Set the secret that signs your browser session with `openssl rand -base64 32 | npx wrangler secret put SESSION_SECRET` and, if your provider gave one, `npx wrangler secret put OIDC_CLIENT_SECRET`.
 6. Sign in to Proton: open `/admin` with `printf 1 | npx wrangler secret put ENROLL_OPEN`, scan the QR code, then close it with `npx wrangler secret delete ENROLL_OPEN`.
 7. Connect your clients (see [Plugin](#plugin-claude-and-chatgpt)).
+
+### Who signs you in
+
+Any [OpenID Connect](https://openid.net/developers/how-connect-works/) provider that supports the code flow with PKCE works. The Worker trusts it to say who you are, and only one account, yours, gets in.
+
+1. Create a client (web application) with the redirect URI `https://<your domain>/auth/callback`. With Google, that is [Google Auth Platform → Clients](https://console.cloud.google.com/auth/clients).
+2. In `wrangler.jsonc`, set `OIDC_ISSUER` to the provider's issuer (for Google, `https://accounts.google.com`) and `OIDC_CLIENT_ID` to the client's id. If the provider gives a client secret, it goes in the secret `OIDC_CLIENT_SECRET`.
+3. Leave `OWNER_ID` as it is until the first deploy. Then open `/admin` as in step 6: the Worker refuses you and shows your account's id. Put that id in `OWNER_ID` and deploy again.
 
 ## Updates
 
@@ -66,6 +74,10 @@ A routine deploy preserves both the client grants and the mailbox session.
 Keep enrollment closed. Open it only to replace an expired or revoked
 Proton session. Disconnecting a client and signing out of Proton are
 separate actions.
+
+### From 0.6.0
+
+The owner token is gone. Choose [who signs you in](#who-signs-you-in), set `SESSION_SECRET`, deploy, and delete the old secret with `npx wrangler secret delete OWNER_TOKEN_SHA256`. Connected clients and the Proton session keep working.
 
 ## Shut down
 

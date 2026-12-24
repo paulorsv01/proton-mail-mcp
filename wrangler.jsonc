@@ -19,8 +19,15 @@
   "vars": {
     // Self-hosting: set your own domain here, in "routes" and in plugin/*.json.
     // MCP_RESOURCE is the public URL of /mcp. OWNER_EMAIL is the Proton address
-    // the Worker serves. Secrets: OWNER_TOKEN_SHA256 and, while signing in, ENROLL_OPEN.
+    // the Worker serves. Secrets: SESSION_SECRET, OIDC_CLIENT_SECRET if the
+    // provider gives one and, while signing in to Proton, ENROLL_OPEN.
     "MCP_RESOURCE": "https://mail.example.com/mcp",
-    "OWNER_EMAIL": "owner@proton.me"
+    "OWNER_EMAIL": "owner@proton.me",
+    // The OpenID Connect provider that signs you in, this Worker's client id
+    // there, and your account (the `sub` of its ID token). Register the redirect
+    // URI <origin of MCP_RESOURCE>/auth/callback.
+    "OIDC_ISSUER": "https://accounts.google.com",
+    "OIDC_CLIENT_ID": "<set me>",
+    "OWNER_ID": "<set me>"
   }
 }

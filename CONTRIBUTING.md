@@ -31,6 +31,7 @@ npm run build                    # wrangler dry run
 |---|---|
 | `src/index.ts` | Worker entry: OAuth provider, routes, MCP endpoint |
 | `src/auth.ts` | `/authorize`, `/admin` sign-in and the `/confirm/<id>` page |
+| `src/signin.ts`, `src/seal.ts` | The owner's sign-in and browser session |
 | `src/mcp.ts` | MCP tools and their schemas |
 | `src/card.ts` | The confirmation card (MCP app) |
 | `src/mailbox.ts` | `Mailbox` Durable Object: session, watcher, pending actions |

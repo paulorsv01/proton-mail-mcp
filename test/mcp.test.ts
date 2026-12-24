@@ -4,6 +4,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { describe, expect, it } from "vitest";
 import { CARD_URI, cardHtml } from "../src/card";
 import { createServer } from "../src/mcp";
+import { startSession } from "../src/signin";
 
 const base = new URL(env.MCP_RESOURCE).origin;
 
@@ -73,13 +74,13 @@ describe("HTTP surface", () => {
     expect(response.headers.get("WWW-Authenticate")).toContain("resource_metadata");
   });
 
-  it("refuses to approve a connection without the owner token", async () => {
-    const body = new URLSearchParams({ handle: "h", decision: "approve", token: "wrong-token-wrong-token-wrong-token" });
+  it("refuses to approve a connection without the owner signed in", async () => {
+    const body = new URLSearchParams({ handle: "h", decision: "approve" });
     const response = await exports.default.fetch(`${base}/authorize`, { method: "POST", body });
     expect(response.status).toBe(403);
   });
 
-  it("refuses clients that would send the token anywhere outside claude.ai, chatgpt.com or localhost", async () => {
+  it("refuses clients that would send a code anywhere outside claude.ai, chatgpt.com or localhost", async () => {
     const register = await exports.default.fetch(`${base}/oauth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -90,7 +91,7 @@ describe("HTTP surface", () => {
       response_type: "code", client_id, redirect_uri: "https://evil.example/cb", state: "s",
       code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256", resource: env.MCP_RESOURCE,
     });
-    const response = await exports.default.fetch(`${base}/authorize?${query}`);
+    const response = await exports.default.fetch(`${base}/authorize?${query}`, { headers: { Cookie: (await startSession(env)).split(";")[0]! } });
     expect(response.status).toBe(400);
     expect(await response.text()).toContain("evil.example");
   });

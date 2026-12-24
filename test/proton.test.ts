@@ -8,6 +8,9 @@ import { htmlToText, mimeToText } from "../src/proton/mail";
 import { fromBase64, openForkPayload, unwrapKeyPassword, wrapKeyPassword } from "../src/proton/sealing";
 import pqPrivate from "./fixtures/postquantum-private.asc";
 import pqPublic from "./fixtures/postquantum-public.asc";
+import { seal } from "../src/seal";
+import { startSession } from "../src/signin";
+import { fakeProvider } from "./fake-provider";
 import {
   ALIAS_MSG_ID,
   ATT_ID,
@@ -254,9 +257,9 @@ describe("through the MCP tools the clients call", () => {
   });
 });
 
-const OWNER_TOKEN = "test-owner-token-0123456789abcdefghijklmnop";
+const signedInCookie = async () => (await startSession(env)).split(";")[0]!;
 
-describe("connecting a client with the owner token", () => {
+describe("connecting a client", () => {
   async function authorizeFlow(redirect: string, clientName: string) {
     const { exports } = await import("cloudflare:workers");
     const base = new URL(env.MCP_RESOURCE).origin;
@@ -270,15 +273,16 @@ describe("connecting a client with the owner token", () => {
       response_type: "code", client_id, redirect_uri: redirect, state: "s1",
       code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256", resource: env.MCP_RESOURCE,
     });
-    const approve = async (token: string) => {
-      const consent = await exports.default.fetch(`${base}/authorize?${query}`);
-      const cookie = consent.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+    const approve = async (session?: string) => {
+      const owner = await signedInCookie();
+      const consent = await exports.default.fetch(`${base}/authorize?${query}`, { headers: { Cookie: owner } });
+      const consentCookie = consent.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
       const page = await consent.text();
       expect(page).not.toContain("<svg");
       const handle = /name="handle" value="([^"]+)"/.exec(page)![1]!;
       return exports.default.fetch(`${base}/authorize?${query}`, {
-        method: "POST", redirect: "manual", headers: { Cookie: cookie },
-        body: new URLSearchParams({ handle, decision: "approve", token }),
+        method: "POST", redirect: "manual", headers: { Cookie: `${session ?? owner}; ${consentCookie}` },
+        body: new URLSearchParams({ handle, decision: "approve" }),
       });
     };
     return { approve, client_id };
@@ -290,7 +294,7 @@ describe("connecting a client with the owner token", () => {
     const { CARD_URI } = await import("../src/card");
     const redirect = "http://127.0.0.1:43210/callback";
     const { approve, client_id } = await authorizeFlow(redirect, "Local test client");
-    const ok = await approve(OWNER_TOKEN);
+    const ok = await approve();
     const code = new URL(ok.headers.get("Location")!).searchParams.get("code")!;
     const response = await exports.default.fetch(new URL("/oauth/token", env.MCP_RESOURCE).href, {
       method: "POST",
@@ -319,14 +323,7 @@ describe("connecting a client with the owner token", () => {
       const { actionId } = draft.structuredContent as { actionId: string };
       const url = new URL("/confirm/" + actionId, env.MCP_RESOURCE).href;
       expect(draft.content[0]).toMatchObject({ text: expect.stringContaining(`[Review in browser](${url})`) });
-      const locked = await (await exports.default.fetch(url)).text();
-      expect(locked).toContain("Sign in to review");
-      expect(locked).not.toContain("Test preview");
-      expect(account.sent.draft).toBeUndefined();
-      const unlock = await exports.default.fetch(url, {
-        method: "POST", redirect: "manual", body: new URLSearchParams({ step: "unlock", token: OWNER_TOKEN }),
-      });
-      const cookie = unlock.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+      const cookie = await signedInCookie();
       const preview = await (await exports.default.fetch(url, { headers: { Cookie: cookie } })).text();
       expect(preview).toContain('value="confirm">Save draft</button>');
       expect(preview).not.toContain("Send now");
@@ -344,11 +341,11 @@ describe("connecting a client with the owner token", () => {
     }
   });
 
-  it("hands claude.ai an authorization code only with the right token, without any Proton step", async () => {
+  it("hands claude.ai an authorization code only for the signed-in owner, without any Proton step", async () => {
     const redirect = "https://claude.ai/api/mcp/auth_callback";
     const { approve } = await authorizeFlow(redirect, "Claude");
-    expect((await approve("x".repeat(43))).status).toBe(403);
-    const ok = await approve(OWNER_TOKEN);
+    expect((await approve("__Host-owner=forged")).status).toBe(403);
+    const ok = await approve();
     expect(ok.status).toBe(302);
     const location = new URL(ok.headers.get("Location")!);
     expect(location.origin + location.pathname).toBe(redirect);
@@ -358,7 +355,7 @@ describe("connecting a client with the owner token", () => {
   it("allows loopback OAuth redirects for Claude Code and Codex CLI", async () => {
     const redirect = "http://127.0.0.1:43210/callback";
     const { approve } = await authorizeFlow(redirect, "Codex CLI");
-    const ok = await approve(OWNER_TOKEN);
+    const ok = await approve();
     expect(ok.status).toBe(302);
     const location = new URL(ok.headers.get("Location")!);
     expect(location.origin + location.pathname).toBe(redirect);
@@ -367,7 +364,7 @@ describe("connecting a client with the owner token", () => {
 });
 
 describe("web confirmation page (/confirm/<id>) for CLI clients", () => {
-  it("hides action details until unlocked with the owner token, then lets the owner edit and confirm", async () => {
+  it("hides action details until the owner signs in, then lets the owner edit and confirm", async () => {
     const { exports } = await import("cloudflare:workers");
     const base = new URL(env.MCP_RESOURCE).origin;
     const account = await fakeAccount();
@@ -377,30 +374,18 @@ describe("web confirmation page (/confirm/<id>) for CLI clients", () => {
     if (!prepared.ok) throw new Error(prepared.error);
     const url = `${base}/confirm/${prepared.value.actionId}`;
 
-    // Unauthenticated GET must not leak the subject or body.
-    const locked = await exports.default.fetch(url);
-    expect(locked.status).toBe(200);
-    const lockedHtml = await locked.text();
-    expect(lockedHtml).toContain("Owner token");
-    expect(lockedHtml).not.toContain("Corpo original");
+    // A stranger is sent to sign in, and learns nothing about the action.
+    const provider = fakeProvider(env.OWNER_ID);
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) =>
+      String(input).startsWith(env.OIDC_ISSUER) ? provider.fetcher(input, init) : account.handler(new Request(input, init)),
+    );
+    const locked = await exports.default.fetch(url, { redirect: "manual" });
+    expect(locked.headers.get("Location")).toContain(env.OIDC_ISSUER);
+    expect(await locked.text()).toBe("");
+    const unsigned = await exports.default.fetch(url, { method: "POST", body: new URLSearchParams({ decision: "confirm" }) });
+    expect(unsigned.status).toBe(403);
 
-    // Wrong token is refused.
-    const bad = await exports.default.fetch(url, {
-      method: "POST",
-      body: new URLSearchParams({ step: "unlock", token: "x".repeat(43) }),
-    });
-    expect(bad.status).toBe(403);
-
-    // Unlocking sets an HttpOnly SameSite=Strict cookie.
-    const unlockRes = await exports.default.fetch(url, {
-      method: "POST",
-      redirect: "manual",
-      body: new URLSearchParams({ step: "unlock", token: OWNER_TOKEN }),
-    });
-    expect(unlockRes.status).toBe(303);
-    const cookie = unlockRes.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
-    expect(cookie).toContain("pm_owner=");
-
+    const cookie = await signedInCookie();
     // Now the owner sees the action with a CSRF token.
     const previewRes = await exports.default.fetch(url, { headers: { Cookie: cookie } });
     expect(previewRes.status).toBe(200);
@@ -412,7 +397,7 @@ describe("web confirmation page (/confirm/<id>) for CLI clients", () => {
     const badCsrf = await exports.default.fetch(url, {
       method: "POST",
       headers: { Cookie: cookie },
-      body: new URLSearchParams({ csrf: "00".repeat(32), decision: "confirm" }),
+      body: new URLSearchParams({ csrf: await seal("form", "another-action", 60_000), decision: "confirm" }),
     });
     expect(badCsrf.status).toBe(403);
 
@@ -437,21 +422,23 @@ describe("/admin, the Proton sign-in", () => {
     expect((await exports.default.fetch(`${base()}/admin/enroll`, { method: "POST", body: "{}" })).status).toBe(404);
   });
 
-  it("when open, asks for the token, shows the QR and finishes the sign-in", async () => {
+  it("when open, needs the owner, shows the QR and finishes the sign-in", async () => {
     const { defaultHandler } = await import("../src/auth");
     const open = { ...env, ENROLL_OPEN: "1" } as Parameters<typeof defaultHandler.fetch>[1];
     const account = await fakeAccount();
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => account.handler(new Request(input, init)));
-    const post = (path: string, body: BodyInit, type?: string) =>
-      defaultHandler.fetch(new Request(`${base()}${path}`, { method: "POST", body, headers: type ? { "Content-Type": type } : {} }), open);
+    const post = (path: string, headers: Record<string, string>, body?: string) =>
+      defaultHandler.fetch(new Request(`${base()}${path}`, { method: "POST", body, headers }), open);
+    const Cookie = await signedInCookie();
 
-    expect((await post("/admin", new URLSearchParams({ token: "x".repeat(43) }))).status).toBe(403);
+    expect((await post("/admin", { Origin: base() })).status).toBe(403);
+    expect((await post("/admin", { Cookie, Origin: "https://sibling.example.com" })).status).toBe(403);
     expect(account.requests).toHaveLength(0);
 
-    const html = await (await post("/admin", new URLSearchParams({ token: OWNER_TOKEN }))).text();
+    const html = await (await post("/admin", { Cookie, Origin: base() })).text();
     expect(html).toContain("<svg");
     const enrollId = /enrollId: "([^"]+)"/.exec(html)![1]!;
-    const poll = async () => (await post("/admin/enroll", JSON.stringify({ enrollId }), "application/json")).json();
+    const poll = async () => (await post("/admin/enroll", { "Content-Type": "application/json" }, JSON.stringify({ enrollId }))).json();
     expect(await poll()).toEqual({ state: "waiting" });
 
     const row = await runInDurableObject(owner(), (_: Mailbox, state) =>
